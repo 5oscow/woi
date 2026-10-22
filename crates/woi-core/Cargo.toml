@@ -5,6 +5,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel = "2.5.0"
+log = "0.4.29"
 flate2 = "1.1.10"
 image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [

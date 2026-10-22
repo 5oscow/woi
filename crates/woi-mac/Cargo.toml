@@ -1,7 +1,27 @@
 [package]
 name = "woi-mac"
+version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/woi-mac.rs"
 
 [dependencies]
+async-channel = "2.5.0"
+block2 = "0.6.2"
+log = "0.4.29"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "block2", "NSEvent", "NSPasteboard", "NSScreen", "NSResponder", "NSView", "NSWindow", "NSColor",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
+    "CGEvent", "CGEventSource", "CGEventTypes",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "NSArray", "NSEnumerator", "NSString",
+] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

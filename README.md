@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # woi
 
 macOS-only (Apple Silicon, macOS 13+) drag-and-drop radial wheel utility, built

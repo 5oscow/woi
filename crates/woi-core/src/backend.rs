@@ -27,7 +27,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Per-job handle handed to backends: cancellation flag + progress sink.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Control {
     cancelled: Arc<AtomicBool>,
     progress: async_channel::Sender<Progress>,
@@ -52,9 +52,12 @@ impl Control {
 
     /// Report fractional progress; `0.0`–`1.0`, values outside are clamped.
     pub fn report(&self, fraction: f32) {
-        let _ = self
+        if let Err(error) = self
             .progress
-            .try_send(Progress::Fraction(fraction.clamp(0.0, 1.0)));
+            .try_send(Progress::Fraction(fraction.clamp(0.0, 1.0)))
+        {
+            log::debug!("progress report dropped: {error}");
+        }
     }
 }
 

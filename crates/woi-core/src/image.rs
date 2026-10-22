@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
-    CFURL, CFURLPathStyle, CGPoint, CGRect, CGSize,
+    CFURL, CFURLPathStyle, CGPoint, CGRect, CGSize, Type,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace, CGContext,
@@ -211,7 +211,12 @@ fn encode_with_destination(
     Ok(())
 }
 
-fn convert_imageio(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
+/// Open a CGImageSource, reject unreadable/truncated data (the provider data
+/// probe forces a real decode — ImageIO otherwise transcodes lazily), and
+/// return the source plus its first image.
+fn validated_source(
+    input: &Path,
+) -> Result<(CFRetained<CGImageSource>, CFRetained<CGImage>), Error> {
     let url = cf_url(input)?;
     let source = unsafe {
         CGImageSource::with_url(&url, None)
@@ -238,23 +243,32 @@ fn convert_imageio(input: &Path, to: Format, output: &Path, ctl: &Control) -> Re
             "image data is incomplete or unreadable".into(),
         ));
     }
-    drop(decoded);
+    Ok((source, image))
+}
+
+/// The raw first image, or an orientation-baked thumbnail of it when EXIF
+/// orientation requires a transform.
+fn oriented_image(source: &CGImageSource, image: &CGImage) -> Result<CFRetained<CGImage>, Error> {
+    if orientation(source) <= 1 {
+        return Ok(image.retain());
+    }
+    let max_side = (CGImage::width(Some(image)) as u32).max(CGImage::height(Some(image)) as u32);
+    let thumb_options = thumbnail_options(max_side);
+    unsafe {
+        source
+            .thumbnail_at_index(0, Some(immutable(&thumb_options)))
+            .ok_or_else(|| Error::Decode("could not decode image".into()))
+    }
+}
+
+fn convert_imageio(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
+    let (source, image) = validated_source(input)?;
     ctl.report(0.2);
-    let orientation = orientation(&source);
-    if orientation <= 1 {
+    if orientation(&source) <= 1 {
         let properties = image_properties(&source, false);
         encode_with_destination(Some(&source), None, properties.as_deref(), to, output)
     } else {
-        let max = unsafe {
-            let image = source.image_at_index(0, None);
-            image.map(|i| (CGImage::width(Some(&i)) as u32).max(CGImage::height(Some(&i)) as u32))
-        };
-        let thumb_options = thumbnail_options(max.unwrap_or(8192));
-        let image = unsafe {
-            source
-                .thumbnail_at_index(0, Some(immutable(&thumb_options)))
-                .ok_or_else(|| Error::Decode("could not decode image".into()))?
-        };
+        let image = oriented_image(&source, &image)?;
         let properties = image_properties(&source, true);
         encode_with_destination(None, Some(&image), properties.as_deref(), to, output)
     }
@@ -352,7 +366,15 @@ fn decode_webp(input: &Path) -> Result<(Vec<u8>, u32, u32), Error> {
 }
 
 fn encode_webp(rgba: &[u8], width: u32, height: u32, output: &Path) -> Result<(), Error> {
-    let memory = webp::Encoder::from_rgba(rgba, width, height).encode(85.0);
+    let mut config =
+        webp::WebPConfig::new().map_err(|_| Error::Backend("WebPConfig init failed".into()))?;
+    config.quality = 85.0;
+    config.method = 2;
+    config.thread_level = 1;
+    config.lossless = 0;
+    let memory = webp::Encoder::from_rgba(rgba, width, height)
+        .encode_advanced(&config)
+        .map_err(|code| Error::Encode(format!("webp encode failed ({code:?})")))?;
     std::fs::write(output, &*memory).map_err(Error::Io)
 }
 
@@ -416,16 +438,8 @@ impl Backend for ImageIoBackend {
             let (rgba, w, h) = match from {
                 Format::Svg => rasterize_svg(input)?,
                 _ => {
-                    let url = cf_url(input)?;
-                    let source = unsafe {
-                        CGImageSource::with_url(&url, None)
-                            .ok_or_else(|| Error::Decode("not a readable image".into()))?
-                    };
-                    let image = unsafe {
-                        source
-                            .image_at_index(0, None)
-                            .ok_or_else(|| Error::Decode("could not decode image".into()))?
-                    };
+                    let (source, image) = validated_source(input)?;
+                    let image = oriented_image(&source, &image)?;
                     rgba_from_cgimage(&image)?
                 }
             };
@@ -454,7 +468,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn ctl() -> Control {
+    pub(crate) fn ctl() -> Control {
         let (tx, _rx) = async_channel::unbounded();
         Control::new(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -462,7 +476,7 @@ mod tests {
         )
     }
 
-    fn backend() -> ImageIoBackend {
+    pub(crate) fn backend() -> ImageIoBackend {
         ImageIoBackend::new()
     }
 
@@ -624,6 +638,37 @@ mod tests {
     }
 
     #[test]
+    fn webp_output_bakes_exif_orientation() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = jpeg(dir.path(), "in.jpg", 40, 20);
+        let url = cf_url(&input).unwrap();
+        let source = unsafe { CGImageSource::with_url(&url, None).unwrap() };
+        let rotated = dir.path().join("rot.jpg");
+        let out_url = cf_url(&rotated).unwrap();
+        let uti = CFString::from_str("public.jpeg");
+        let props = CFMutableDictionary::<CFString, CFType>::with_capacity(1);
+        let six = CFNumber::new_i32(6);
+        unsafe {
+            props.add(kCGImagePropertyOrientation, as_cftype(&*six));
+        }
+        unsafe {
+            let dest = CGImageDestination::with_url(&out_url, &uti, 1, None).unwrap();
+            dest.add_image_from_source(&source, 0, Some(props.as_opaque()));
+            assert!(dest.finalize());
+        }
+        let out = dir.path().join("out.webp");
+        backend()
+            .convert(&rotated, Format::Jpeg, Format::Webp, &out, &ctl())
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(
+            &std::fs::read(&out).unwrap(),
+            image::ImageFormat::WebP,
+        )
+        .unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (20, 40));
+    }
+
+    #[test]
     fn truncated_png_is_decode_error() {
         let dir = tempfile::tempdir().unwrap();
         let good = png_with_alpha(dir.path(), "good.png");
@@ -635,5 +680,46 @@ mod tests {
             .convert(&input, Format::Png, Format::Jpeg, &out, &ctl())
             .unwrap_err();
         assert!(matches!(err, Error::Decode(_) | Error::Encode(_)));
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    #[test]
+    fn orientation6_4000x3000_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("big.jpg");
+        let img = image::RgbImage::from_fn(4000, 3000, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 251) as u8, ((x * y) % 251) as u8])
+        });
+        img.save(&input).unwrap();
+        // stamp orientation 6 via ImageIO
+        let url = cf_url(&input).unwrap();
+        let source = unsafe { CGImageSource::with_url(&url, None).unwrap() };
+        let oriented = dir.path().join("big6.jpg");
+        let out_url = cf_url(&oriented).unwrap();
+        let uti = CFString::from_str("public.jpeg");
+        let props = CFMutableDictionary::<CFString, CFType>::with_capacity(1);
+        let six = CFNumber::new_i32(6);
+        unsafe {
+            props.add(kCGImagePropertyOrientation, as_cftype(&*six));
+        }
+        unsafe {
+            let d = CGImageDestination::with_url(&out_url, &uti, 1, None).unwrap();
+            d.add_image_from_source(&source, 0, Some(props.as_opaque()));
+            assert!(d.finalize());
+        }
+        let out = dir.path().join("out.png");
+        let start = std::time::Instant::now();
+        tests::backend()
+            .convert(&oriented, Format::Jpeg, Format::Png, &out, &tests::ctl())
+            .unwrap();
+        eprintln!(
+            "orientation6 4000x3000 JPEG->PNG: {} ms",
+            start.elapsed().as_millis()
+        );
+        let decoded = image::open(&out).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3000, 4000));
     }
 }

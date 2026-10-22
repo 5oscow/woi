@@ -8,6 +8,12 @@ name = "woi"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2.5.0"
+env_logger = "0.11"
+log = "0.4.29"
+raw-window-handle = "0.6.2"
+woi-core = { path = "../woi-core" }
+woi-mac = { path = "../woi-mac" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "cfb894a5dde8ccf3fba1659164f47fdd1c024e2e", default-features = false }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "cfb894a5dde8ccf3fba1659164f47fdd1c024e2e", features = ["font-kit", "runtime_shaders"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEvent"] }

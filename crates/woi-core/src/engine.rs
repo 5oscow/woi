@@ -9,6 +9,7 @@ use crate::format::{Format, detect};
 use crate::outputs::curated;
 
 /// A single conversion request.
+#[derive(Clone, Debug)]
 pub struct Job {
     /// File to convert; must exist and be a regular file.
     pub input: PathBuf,
@@ -20,6 +21,7 @@ pub struct Job {
 
 /// Progress reported on a job's channel. Every job sends exactly one terminal
 /// message (`Done`, `Failed`, or `Cancelled`), after which the channel closes.
+#[derive(Clone, Debug)]
 pub enum Progress {
     /// Fraction of work complete, `0.0`–`1.0`.
     Fraction(f32),
@@ -118,16 +120,26 @@ impl Engine {
     }
 
     fn run(&self, job: Job, tx: async_channel::Sender<Progress>, cancel: Arc<AtomicBool>) {
-        let _acquire = self.permit_tx.send_blocking(());
+        if let Err(error) = self.permit_tx.send_blocking(()) {
+            log::error!("permit channel closed: {error}");
+            if let Err(send_error) = tx.send_blocking(Progress::Failed("engine shut down".into())) {
+                log::debug!("failure report dropped (handle gone): {send_error}");
+            }
+            return;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| self.execute(&job, &tx, &cancel)));
-        let _ = self.permit_rx.try_recv();
+        if let Err(error) = self.permit_rx.try_recv() {
+            log::warn!("permit release failed: {error}");
+        }
         let terminal = match result {
             Ok(Ok(path)) => Progress::Done(path),
             Ok(Err(Error::Cancelled)) => Progress::Cancelled,
             Ok(Err(err)) => Progress::Failed(err.to_string()),
             Err(_) => Progress::Failed("backend panicked".to_string()),
         };
-        let _ = tx.send_blocking(terminal);
+        if let Err(error) = tx.send_blocking(terminal) {
+            log::debug!("job result dropped (handle gone): {error}");
+        }
     }
 
     fn execute(
@@ -160,12 +172,16 @@ impl Engine {
         let result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
         match result {
             Ok(()) if cancel.load(Ordering::Relaxed) => {
-                let _ = std::fs::remove_file(&tmp);
+                if let Err(error) = std::fs::remove_file(&tmp) {
+                    log::warn!("could not remove temp file {}: {error}", tmp.display());
+                }
                 Err(Error::Cancelled)
             }
             Ok(()) => link_unique(&tmp, &job.input, job.to.extension(), &dir),
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
+                if let Err(error) = std::fs::remove_file(&tmp) {
+                    log::warn!("could not remove temp file {}: {error}", tmp.display());
+                }
                 Err(err)
             }
         }
@@ -233,8 +249,48 @@ fn link_unique(tmp: &Path, input: &Path, ext: &str, dir: &Path) -> Result<PathBu
                 return Ok(candidate);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return reserve_and_rename(tmp, &stem, ext, dir, index),
+        }
+    }
+    unreachable!()
+}
+
+/// Filesystems without hard links (exFAT, SMB): reserve the destination name
+/// with an atomic `create_new` placeholder, then rename the temp over it.
+fn reserve_and_rename(
+    tmp: &Path,
+    stem: &str,
+    ext: &str,
+    dir: &Path,
+    start_index: u32,
+) -> Result<PathBuf, Error> {
+    for index in start_index.. {
+        let candidate = output_candidate(stem, ext, dir, index);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => {
+                if let Err(err) = std::fs::rename(tmp, &candidate) {
+                    if let Err(error) = std::fs::remove_file(&candidate) {
+                        log::warn!(
+                            "could not remove placeholder {}: {error}",
+                            candidate.display()
+                        );
+                    }
+                    if let Err(error) = std::fs::remove_file(tmp) {
+                        log::warn!("could not remove temp file {}: {error}", tmp.display());
+                    }
+                    return Err(Error::Io(err));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                let _ = std::fs::remove_file(tmp);
+                if let Err(error) = std::fs::remove_file(tmp) {
+                    log::warn!("could not remove temp file {}: {error}", tmp.display());
+                }
                 return Err(Error::Io(err));
             }
         }
@@ -247,6 +303,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn reserve_and_rename_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp.bin");
+        std::fs::write(&tmp, b"data").unwrap();
+        let out = reserve_and_rename(&tmp, "photo", "jpg", dir.path(), 0).unwrap();
+        assert_eq!(out, dir.path().join("photo.jpg"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"data");
+        assert!(!tmp.exists());
+        // existing candidate -> next index
+        let tmp2 = dir.path().join("tmp2.bin");
+        std::fs::write(&tmp2, b"new").unwrap();
+        let out = reserve_and_rename(&tmp2, "photo", "jpg", dir.path(), 0).unwrap();
+        assert_eq!(out, dir.path().join("photo 2.jpg"));
+        assert_eq!(
+            std::fs::read(dir.path().join("photo.jpg")).unwrap(),
+            b"data"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+    }
 
     #[test]
     fn unique_output_path_collisions() {
