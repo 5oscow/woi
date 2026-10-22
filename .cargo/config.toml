@@ -1,0 +1,6 @@
+# ".noindex" suffix keeps Spotlight from indexing the target directory.
+[build]
+target-dir = "target.noindex"
+
+[net]
+git-fetch-with-cli = true
