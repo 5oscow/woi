@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::controller::{Controller, HudState};
 use crate::theme::{self, color};
+use crate::wheel::{polygon_path, push_arc};
 
 pub const HUD_WIDTH: f32 = 320.0;
 pub const HUD_HEIGHT: f32 = 88.0;
@@ -99,36 +100,42 @@ fn ring_path(
     builder.build().ok()
 }
 
-fn check_path(cx: f32, cy: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
-    let mut builder = PathBuilder::stroke(px(2.0));
-    builder.move_to(point(px(cx - size * 0.5), px(cy)));
-    builder.line_to(point(px(cx - size * 0.1), px(cy + size * 0.4)));
-    builder.line_to(point(px(cx + size * 0.5), px(cy - size * 0.45)));
+fn disc_path(center_x: f32, center_y: f32, radius: f32) -> Option<gpui::Path<gpui::Pixels>> {
+    let mut outline = Vec::new();
+    push_arc(
+        &mut outline,
+        (center_x, center_y),
+        radius,
+        0.0,
+        std::f32::consts::TAU,
+    );
+    polygon_path(&outline, None)
+}
+
+fn check_path(center_x: f32, center_y: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
+    let mut builder = PathBuilder::stroke(px(2.4));
+    builder.move_to(point(
+        px(center_x - size * 0.30),
+        px(center_y + size * 0.02),
+    ));
+    builder.line_to(point(
+        px(center_x - size * 0.07),
+        px(center_y + size * 0.26),
+    ));
+    builder.line_to(point(
+        px(center_x + size * 0.32),
+        px(center_y - size * 0.24),
+    ));
     builder.build().ok()
 }
 
-fn cross_path(cx: f32, cy: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
-    let half = size * 0.35;
-    let mut builder = PathBuilder::fill();
-    // small cross as two rects approximated by 8-point polygon
-    let arm = size * 0.14;
-    for (x, y) in [
-        (cx - arm, cy - half),
-        (cx + arm, cy - half),
-        (cx + arm, cy - arm),
-        (cx + half, cy - arm),
-        (cx + half, cy + arm),
-        (cx + arm, cy + arm),
-        (cx + arm, cy + half),
-        (cx - arm, cy + half),
-        (cx - arm, cy + arm),
-        (cx - half, cy + arm),
-        (cx - half, cy - arm),
-        (cx - arm, cy - arm),
-    ] {
-        builder.line_to(point(px(x), px(y)));
-    }
-    builder.close();
+fn cross_path(center_x: f32, center_y: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
+    let reach = size * 0.24;
+    let mut builder = PathBuilder::stroke(px(2.4));
+    builder.move_to(point(px(center_x - reach), px(center_y - reach)));
+    builder.line_to(point(px(center_x + reach), px(center_y + reach)));
+    builder.move_to(point(px(center_x + reach), px(center_y - reach)));
+    builder.line_to(point(px(center_x - reach), px(center_y + reach)));
     builder.build().ok()
 }
 
@@ -165,9 +172,9 @@ impl Render for HudView {
 
         let glyph = canvas(
             move |_bounds, _window, _cx| (),
-            move |_bounds, _unit, window, _cx| {
-                let cx = 44.0;
-                let cy = 32.0;
+            move |bounds, _unit, window, _cx| {
+                let cx = bounds.origin.x.as_f32() + 28.0;
+                let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
                 if is_progress {
                     if let Some(track) = ring_path(cx, cy, 10.0, 1.0) {
                         window.paint_path(track, color(0xffffff, 0.14));
@@ -176,17 +183,17 @@ impl Render for HudView {
                         window.paint_path(arc, color(theme::ACCENT_CONVERT, 1.0));
                     }
                 } else if is_success {
-                    if let Some(disc) = ring_path(cx, cy, 11.0, 1.0) {
-                        window.paint_path(disc.clone(), color(0x34D399, 1.0));
+                    if let Some(disc) = disc_path(cx, cy, 11.0) {
+                        window.paint_path(disc, color(0x34D399, 1.0));
                     }
-                    if let Some(check) = check_path(cx, cy, 14.0) {
+                    if let Some(check) = check_path(cx, cy, 22.0) {
                         window.paint_path(check, color(0x0C0C11, 1.0));
                     }
                 } else if is_error {
-                    if let Some(disc) = ring_path(cx, cy, 11.0, 1.0) {
+                    if let Some(disc) = disc_path(cx, cy, 11.0) {
                         window.paint_path(disc, color(0xF87171, 1.0));
                     }
-                    if let Some(cross) = cross_path(cx, cy, 14.0) {
+                    if let Some(cross) = cross_path(cx, cy, 22.0) {
                         window.paint_path(cross, color(0xffffff, 1.0));
                     }
                 }
@@ -219,7 +226,7 @@ impl Render for HudView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().w(px(72.0)).h_full().child(glyph))
+                    .child(div().relative().w(px(56.0)).h_full().child(glyph))
                     .child(
                         div()
                             .flex()

@@ -444,7 +444,10 @@ impl Controller {
                 set.outputs.push(path);
                 set.fractions[index] = 1.0;
             }
-            Err(reason) if reason == "cancelled" => set.cancelled += 1,
+            Err(reason) if reason == "cancelled" => {
+                set.cancelled += 1;
+                set.fractions[index] = 1.0;
+            }
             Err(reason) => {
                 set.failures.push(reason);
                 set.fractions[index] = 1.0;
@@ -643,7 +646,7 @@ fn set_fraction(set: &JobSet) -> f32 {
     if set.total == 0 {
         return 0.0;
     }
-    (set.finished as f32 + set.fractions.iter().sum::<f32>()) / (2.0 * set.total as f32)
+    set.fractions.iter().sum::<f32>() / set.total as f32
 }
 
 fn subject(files: &[PathBuf]) -> gpui::SharedString {
@@ -826,6 +829,34 @@ mod tests {
         assert!(!controller.is_open());
         // stale grace expiry is a no-op after a drop
         assert!(controller.update(Input::GraceExpired).is_empty());
+    }
+
+    #[test]
+    fn progress_fraction_is_mean_of_job_fractions() {
+        let mut controller = controller();
+        start(&mut controller);
+        controller.update(Input::Dropped {
+            paths: vec![touch("p.jpg"), touch("q.jpg")],
+            offset: (0.0, -101.0),
+        });
+        let fraction = |controller: &Controller| match controller.hud() {
+            Some(HudState::Progress { fraction, .. }) => *fraction,
+            other => panic!("expected progress, got {other:?}"),
+        };
+        controller.update(Input::JobProgress {
+            job: 1,
+            fraction: 0.6,
+        });
+        assert!((fraction(&controller) - 0.3).abs() < 1e-5);
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(touch("p.png")),
+        });
+        controller.update(Input::JobProgress {
+            job: 2,
+            fraction: 0.5,
+        });
+        assert!((fraction(&controller) - 0.75).abs() < 1e-5);
     }
 
     #[test]

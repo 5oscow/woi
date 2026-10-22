@@ -301,7 +301,13 @@ fn polar_xy(center: f32, radius: f32, angle: f32) -> (f32, f32) {
     (center + radius * angle.sin(), center - radius * angle.cos())
 }
 
-fn push_arc(points: &mut Vec<(f32, f32)>, center: (f32, f32), radius: f32, from: f32, to: f32) {
+pub(crate) fn push_arc(
+    points: &mut Vec<(f32, f32)>,
+    center: (f32, f32),
+    radius: f32,
+    from: f32,
+    to: f32,
+) {
     let segments = arc_segments(radius, to - from);
     for step in 0..=segments {
         let angle = from + (to - from) * step as f32 / segments as f32;
@@ -407,7 +413,7 @@ fn ring_outline(center: f32, inner: f32, outer: f32) -> Vec<(f32, f32)> {
 
 const RING_BREAK: (f32, f32) = (f32::NAN, f32::NAN);
 
-fn polygon_path(outline: &[(f32, f32)], stroke: Option<f32>) -> Option<Path<Pixels>> {
+pub(crate) fn polygon_path(outline: &[(f32, f32)], stroke: Option<f32>) -> Option<Path<Pixels>> {
     let mut builder = match stroke {
         Some(width) => PathBuilder::stroke(px(width)),
         None => PathBuilder::fill(),

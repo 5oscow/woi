@@ -233,6 +233,7 @@ pub fn run(out_dir: &Path) {
     );
     // ---- HUD states ----
     let jpg_drop = vec![fixtures.join("a.jpg")];
+    let heic_for_hud = fixtures.join("shot.heic");
     let hud_cases: Vec<(&str, Box<dyn Fn(&Rc<RefCell<Controller>>)>)> = vec![
         (
             "hud-progress",
@@ -251,15 +252,15 @@ pub fn run(out_dir: &Path) {
                 });
                 controller.borrow_mut().update(Input::JobProgress {
                     job: 1,
-                    fraction: 0.42,
+                    fraction: 0.6,
                 });
             }),
         ),
         (
             "hud-success",
-            Box::new(|controller: &Rc<RefCell<Controller>>| {
+            Box::new(move |controller: &Rc<RefCell<Controller>>| {
                 controller.borrow_mut().update(Input::DragStarted {
-                    files: vec![PathBuf::from("/tmp/photo.heic")],
+                    files: vec![heic_for_hud.clone()],
                     cursor,
                 });
                 controller.borrow_mut().update(Input::ModifierPressed {
