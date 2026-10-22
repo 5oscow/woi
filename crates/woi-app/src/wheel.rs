@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Context, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px,
-    rgb, rgba,
 };
 use woi_core::Format;
 
