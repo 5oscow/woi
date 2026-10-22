@@ -1,13 +1,13 @@
 //! Wheel model, slice geometry, and the GPUI view.
 
 use std::cell::RefCell;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Background, Context, Path, PathBuilder, Pixels, Point, Render, Rgba, SharedString, Window,
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    Background, Context, Path, PathBuilder, Pixels, Render, SharedString, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use woi_core::Format;
 
@@ -72,15 +72,11 @@ pub enum Hit {
     Slice(usize),
 }
 
-/// Angular bounds of slice `index`: 0 rad at 12 o'clock, clockwise.
-/// Each end is inset by half the gap so the visual gap is `GAP_PT` wide.
+/// Nominal angular bounds of slice `index`: slice 0 is centered at 12 o'clock
+/// (0 rad), angles grow clockwise.
 pub fn slice_arc(count: usize, index: usize) -> (f32, f32) {
     let per = TAU / count.max(1) as f32;
-    let gap_half = (theme::GAP_PT * 0.5) / theme::OUTER_RADIUS;
-    (
-        index as f32 * per + gap_half,
-        (index + 1) as f32 * per - gap_half,
-    )
+    ((index as f32 - 0.5) * per, (index as f32 + 0.5) * per)
 }
 
 /// `offset` is window-relative in points, wheel center at window center.
@@ -91,8 +87,8 @@ pub fn hit_test(offset: (f32, f32), count: usize) -> Hit {
     if count == 0 || radius < theme::INNER_RADIUS {
         return Hit::Hub;
     }
-    let angle = dx.atan2(-dy).rem_euclid(TAU);
     let per = TAU / count as f32;
+    let angle = (dx.atan2(-dy) + per / 2.0).rem_euclid(TAU);
     Hit::Slice((angle / per) as usize % count)
 }
 
@@ -106,10 +102,15 @@ pub fn accent(kind: WheelKind) -> u32 {
 
 fn kind_title(kind: WheelKind) -> &'static str {
     match kind {
-        WheelKind::Convert => "⇧ Convert",
-        WheelKind::Tools => "⌘ Tools",
-        WheelKind::Actions => "⌃ Actions",
+        WheelKind::Convert => "CONVERT",
+        WheelKind::Tools => "TOOLS",
+        WheelKind::Actions => "ACTIONS",
     }
+}
+
+fn is_light(rgb24: u32) -> bool {
+    let channel = |shift: u32| ((rgb24 >> shift) & 0xFF) as f32 / 255.0;
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0) > 0.6
 }
 
 fn slice_description(wheel: &Wheel, index: Option<usize>) -> String {
@@ -136,6 +137,7 @@ pub struct WheelView {
     opened_at: Instant,
     closing_at: Option<Instant>,
     hover_grow: f32,
+    last_hover: Option<usize>,
     last_frame: Instant,
     #[allow(clippy::type_complexity)]
     pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
@@ -149,6 +151,7 @@ impl WheelView {
             opened_at: Instant::now(),
             closing_at: None,
             hover_grow: 0.0,
+            last_hover: None,
             last_frame: Instant::now(),
             demo_quit: None,
             demo_mode: false,
@@ -285,148 +288,150 @@ fn arc_segments(radius: f32, span: f32) -> usize {
     ((radius * span.abs()) / 1.5).ceil().max(3.0) as usize
 }
 
-fn polar(center: f32, radius: f32, angle: f32) -> Point<Pixels> {
-    point(
-        px(center + radius * angle.sin()),
-        px(center - radius * angle.cos()),
-    )
+fn polar_xy(center: f32, radius: f32, angle: f32) -> (f32, f32) {
+    (center + radius * angle.sin(), center - radius * angle.cos())
 }
 
-fn push_arc(builder: &mut PathBuilder, center: f32, radius: f32, a0: f32, a1: f32, first: bool) {
-    let segs = arc_segments(radius, a1 - a0);
-    for i in 0..=segs {
-        let angle = a0 + (a1 - a0) * i as f32 / segs as f32;
-        let p = polar(center, radius, angle);
-        if first && i == 0 {
-            builder.move_to(p);
-        } else {
-            builder.line_to(p);
-        }
+fn push_arc(points: &mut Vec<(f32, f32)>, center: (f32, f32), radius: f32, from: f32, to: f32) {
+    let segments = arc_segments(radius, to - from);
+    for step in 0..=segments {
+        let angle = from + (to - from) * step as f32 / segments as f32;
+        points.push((
+            center.0 + radius * angle.sin(),
+            center.1 - radius * angle.cos(),
+        ));
     }
 }
 
-/// Fillet arc of radius `rc` between direction d0->d1 turning at `corner`,
-/// in the local 90° tangent frame at an annular-sector corner.
-/// `rad_out` is the outward radial unit dir at the corner angle,
-/// `tan_cw` the clockwise tangential unit dir.
-fn fillet(
-    builder: &mut PathBuilder,
+#[derive(Clone, Copy)]
+struct SectorShape {
     center: f32,
-    corner: (f32, f32),
-    from: (f32, f32),
-    to: (f32, f32),
-    rc: f32,
-) {
-    // tangent points: `rc` back along `from`, `rc` forward along `to`
-    let t1 = (corner.0 - from.0 * rc, corner.1 - from.1 * rc);
-    let t2 = (corner.0 + to.0 * rc, corner.1 + to.1 * rc);
-    builder.line_to(point(px(t1.0), px(t1.1)));
-    // quadratic-ish arc via few line segments around center = corner - from*rc + to*rc
-    let c = (
-        corner.0 - from.0 * rc + to.0 * rc,
-        corner.1 - from.1 * rc + to.1 * rc,
-    );
-    let segs = 4;
-    let a0 = (t1.0 - c.0).atan2(-(t1.1 - c.1));
-    let mut a1 = (t2.0 - c.0).atan2(-(t2.1 - c.1));
-    while a1 <= a0 {
-        a1 += TAU;
-    }
-    if a1 - a0 > TAU * 0.75 {
-        a1 = a0 + (a1 - a0 - TAU);
-    }
-    for i in 1..=segs {
-        let a = a0 + (a1 - a0) * i as f32 / segs as f32;
-        builder.line_to(point(px(c.0 + rc * a.sin()), px(c.1 - rc * a.cos())));
-    }
-}
-
-/// Rounded annular sector: `rc` fillets at all 4 corners (count>1) or a plain
-/// ring (count==1). `radial_outset` widens the shape by `expand` pt outward.
-fn rounded_sector_path(
-    start: f32,
-    end: f32,
     inner: f32,
     outer: f32,
-    center: f32,
-    rc: f32,
-    expand: f32,
-    full_ring: bool,
-) -> PathBuilder {
-    let inner = (inner - expand).max(4.0);
-    let outer = outer + expand;
-    let mut builder = PathBuilder::fill();
-    if full_ring {
-        builder.move_to(polar(center, outer, 0.0));
-        push_arc(&mut builder, center, outer, 0.0, TAU, false);
-        builder.close();
-        builder.move_to(polar(center, inner, 0.0));
-        push_arc(&mut builder, center, inner, 0.0, TAU, false);
-        builder.close();
-        return builder;
-    }
-    let rc = rc
-        .min((outer - inner) / 2.5)
-        .min((end - start) * inner / 3.0);
-    // corner points
-    let dir = |a: f32| (a.sin(), -a.cos()); // radial outward unit
-    let tan = |a: f32| (a.cos(), a.sin()); // clockwise tangent unit
-    let pt = |r: f32, a: f32| (center + r * a.sin(), center - r * a.cos());
-    let mut builder2 = PathBuilder::fill();
-    // start slightly after first fillet's tangent point on outer arc
-    let (os, oe, is_, ie) = (
-        pt(outer, start),
-        pt(outer, end),
-        pt(inner, start),
-        pt(inner, end),
-    );
-    // move to outer@start fillet end (along arc)
-    let t_start = (os.0 + tan(start).0 * rc, os.1 + tan(start).1 * rc);
-    builder2.move_to(point(px(t_start.0), px(t_start.1)));
-    // outer arc start->end inset by angular fillet
-    let inset = (rc / outer).min((end - start) / 3.0);
-    push_arc(
-        &mut builder2,
-        center,
-        outer,
-        start + inset,
-        end - inset,
-        false,
-    );
-    // fillet at outer@end
-    fillet(&mut builder2, center, oe, tan(end), dir(end), rc);
-    // radial edge down to inner@end fillet
-    let _ = is_;
-    fillet(
-        &mut builder2,
-        center,
-        ie,
-        (dir(end).0 * -1.0, dir(end).1 * -1.0),
-        (tan(end).0 * -1.0, tan(end).1 * -1.0),
-        rc,
-    );
-    // inner arc end->start (reversed)
-    let inner_inset = (rc / inner).min((end - start) / 3.0);
-    push_arc(
-        &mut builder2,
+    corner: f32,
+    half_gap: f32,
+}
+
+/// Outline of the annular sector between nominal radial edges `start` and
+/// `end` (0 rad = 12 o'clock, clockwise): the inset sector grown by a disk of
+/// radius `corner`, so every corner is a true circular fillet and both radial
+/// edges sit `half_gap` inside the nominal edge lines.
+fn sector_outline(shape: &SectorShape, start: f32, end: f32) -> Vec<(f32, f32)> {
+    let SectorShape {
         center,
         inner,
-        end - inner_inset,
-        start + inner_inset,
-        false,
+        outer,
+        corner,
+        half_gap,
+    } = *shape;
+    let corner = corner.min((outer - inner) / 2.0 - 0.5).max(0.0);
+    let offset = corner + half_gap;
+    let outer_center_radius = outer - corner;
+    let inner_center_radius = inner + corner;
+    let outer_alpha = (offset / outer_center_radius).clamp(-1.0, 1.0).asin();
+    let inner_alpha = (offset / inner_center_radius).clamp(-1.0, 1.0).asin();
+    let origin = (center, center);
+    let mut points = Vec::new();
+    push_arc(
+        &mut points,
+        origin,
+        outer,
+        start + outer_alpha,
+        end - outer_alpha,
     );
-    // fillet at inner@start
-    fillet(
-        &mut builder2,
-        center,
-        is_,
-        (tan(start).0 * -1.0, tan(start).1 * -1.0),
-        dir(start),
-        rc,
+    let corner_center = polar_xy(center, outer_center_radius, end - outer_alpha);
+    push_arc(
+        &mut points,
+        corner_center,
+        corner,
+        end - outer_alpha,
+        end + FRAC_PI_2,
     );
-    builder2.close();
-    let _ = builder;
-    builder2
+    let corner_center = polar_xy(center, inner_center_radius, end - inner_alpha);
+    push_arc(
+        &mut points,
+        corner_center,
+        corner,
+        end + FRAC_PI_2,
+        end - inner_alpha + PI,
+    );
+    push_arc(
+        &mut points,
+        origin,
+        inner,
+        end - inner_alpha,
+        start + inner_alpha,
+    );
+    let corner_center = polar_xy(center, inner_center_radius, start + inner_alpha);
+    push_arc(
+        &mut points,
+        corner_center,
+        corner,
+        start + inner_alpha + PI,
+        start + 3.0 * FRAC_PI_2,
+    );
+    let corner_center = polar_xy(center, outer_center_radius, start + outer_alpha);
+    push_arc(
+        &mut points,
+        corner_center,
+        corner,
+        start - FRAC_PI_2,
+        start + outer_alpha,
+    );
+    points
+}
+
+fn circle_outline(center: f32, radius: f32) -> Vec<(f32, f32)> {
+    let mut points = Vec::new();
+    push_arc(&mut points, (center, center), radius, 0.0, TAU);
+    points
+}
+
+/// Two opposite-wound contours so the hole stays empty under any fill rule.
+fn ring_outline(center: f32, inner: f32, outer: f32) -> Vec<(f32, f32)> {
+    let mut points = Vec::new();
+    push_arc(&mut points, (center, center), outer, 0.0, TAU);
+    points.push(RING_BREAK);
+    push_arc(&mut points, (center, center), inner.max(1.0), TAU, 0.0);
+    points
+}
+
+const RING_BREAK: (f32, f32) = (f32::NAN, f32::NAN);
+
+fn polygon_path(outline: &[(f32, f32)], stroke: Option<f32>) -> Option<Path<Pixels>> {
+    let mut builder = match stroke {
+        Some(width) => PathBuilder::stroke(px(width)),
+        None => PathBuilder::fill(),
+    };
+    let mut contour_start = true;
+    for &(x, y) in outline {
+        if x.is_nan() {
+            builder.close();
+            contour_start = true;
+            continue;
+        }
+        let vertex = point(px(x), px(y));
+        if contour_start {
+            builder.move_to(vertex);
+            contour_start = false;
+        } else {
+            builder.line_to(vertex);
+        }
+    }
+    builder.close();
+    builder.build().ok()
+}
+
+fn kind_glyph(kind: WheelKind) -> &'static str {
+    match kind {
+        WheelKind::Convert => "⇧",
+        WheelKind::Tools => "⌘",
+        WheelKind::Actions => "⌃",
+    }
+}
+
+pub fn mid_angle(count: usize, index: usize) -> f32 {
+    index as f32 * TAU / count.max(1) as f32
 }
 
 impl Render for WheelView {
@@ -439,11 +444,16 @@ impl Render for WheelView {
             }
         };
 
-        // advance hover spring
-        let dt = self.last_frame.elapsed().as_secs_f32();
+        let delta = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
+        if hover != self.last_hover {
+            if hover.is_some() {
+                self.hover_grow *= 0.4;
+            }
+            self.last_hover = hover;
+        }
         let target: f32 = if hover.is_some() { 1.0 } else { 0.0 };
-        self.hover_grow += (target - self.hover_grow) * (dt * 18.0).min(1.0);
+        self.hover_grow += (target - self.hover_grow) * (delta * 18.0).min(1.0);
         if (self.hover_grow - target).abs() < 0.002 {
             self.hover_grow = target;
         }
@@ -459,54 +469,112 @@ impl Render for WheelView {
         let center = theme::WINDOW_SIZE / 2.0;
         let accent = accent(wheel.kind);
         let count = wheel.slices.len();
+        let grow = self.hover_grow;
+        let inner_radius = theme::INNER_RADIUS * scale;
+        let outer_radius = theme::OUTER_RADIUS * scale;
+        let shape = |expand: f32, extra_outer: f32| SectorShape {
+            center,
+            inner: inner_radius - expand,
+            outer: outer_radius + extra_outer + expand,
+            corner: theme::SLICE_CORNER_RADIUS * scale + expand,
+            half_gap: theme::GAP_PT * 0.5 * scale - expand,
+        };
 
-        // --- slice paths ---
-        let grow = self.hover_grow * 8.0;
-        let paths: Vec<(gpui::Path<Pixels>, Background)> = (0..count)
-            .map(|index| {
-                let (mut start, mut end) = slice_arc(count, index);
-                let inner = theme::INNER_RADIUS * scale;
-                let mut outer = theme::OUTER_RADIUS * scale;
-                let hovered = Some(index) == hover && self.hover_grow > 0.0;
-                if hovered {
-                    outer += grow;
-                }
-                let fill: Background = if !wheel.slices[index].enabled {
-                    color(0xffffff, 0.03).into()
-                } else if hovered {
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(hsla(shift_light(accent, 0.12), 0.96), 0.0),
-                        linear_color_stop(hsla(accent, 0.88), 1.0),
-                    )
-                } else {
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(hsla(0xffffff, 0.10), 0.0),
-                        linear_color_stop(hsla(0xffffff, 0.04), 1.0),
-                    )
-                };
-                // hover edge highlight: stroke-ish handled by fill accent
-                let _ = (&mut start, &mut end);
-                (
-                    rounded_sector_path(
-                        start,
-                        end,
-                        inner,
-                        outer,
-                        center,
-                        theme::SLICE_CORNER_RADIUS,
-                        0.0,
-                        count == 1,
-                    )
-                    .build(),
-                    fill,
+        let mut layers: Vec<(Path<Pixels>, Background)> = Vec::new();
+        let mut push = |outline: Vec<(f32, f32)>, stroke: Option<f32>, fill: Background| {
+            if let Some(path) = polygon_path(&outline, stroke) {
+                layers.push((path, fill));
+            }
+        };
+        let outline_for = |index: usize, expand: f32, extra_outer: f32| {
+            let (start, end) = slice_arc(count, index);
+            if count == 1 {
+                ring_outline(
+                    center,
+                    inner_radius - expand,
+                    outer_radius + extra_outer + expand,
                 )
-            })
-            .filter_map(|(path, fill)| path.ok().map(|path| (path, fill)))
-            .collect();
+            } else {
+                sector_outline(&shape(expand, extra_outer), start, end)
+            }
+        };
 
-        // --- disc ---
+        if count == 0 {
+            push(
+                ring_outline(center, inner_radius, outer_radius),
+                None,
+                color(0xffffff, 0.05).into(),
+            );
+        }
+        let hovered_index = hover.filter(|_| self.hover_grow > 0.0 && count > 0);
+        if let Some(index) = hovered_index
+            && wheel.slices[index].enabled
+        {
+            for (expand, alpha) in [(7.0, 0.08), (3.0, 0.16)] {
+                push(
+                    outline_for(index, expand * scale, grow * 8.0),
+                    None,
+                    color(accent, alpha * grow).into(),
+                );
+            }
+        }
+        for index in 0..count {
+            let hovered = hovered_index == Some(index);
+            let fill: Background = if !wheel.slices[index].enabled {
+                color(0xffffff, 0.03).into()
+            } else if hovered {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(hsla(shift_light(accent, 0.12), 0.96), 0.0),
+                    linear_color_stop(hsla(accent, 0.88), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(hsla(0xffffff, 0.10), 0.0),
+                    linear_color_stop(hsla(0xffffff, 0.04), 1.0),
+                )
+            };
+            let extra_outer = if hovered { grow * 8.0 } else { 0.0 };
+            push(outline_for(index, 0.0, extra_outer), None, fill);
+            if hovered {
+                push(
+                    outline_for(index, 0.0, extra_outer),
+                    Some(1.0),
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(hsla(0xffffff, 0.34), 0.0),
+                        linear_color_stop(hsla(0xffffff, 0.04), 1.0),
+                    ),
+                );
+            }
+        }
+
+        push(
+            circle_outline(center, theme::DISC_RADIUS * scale - 0.5),
+            Some(1.0),
+            linear_gradient(
+                180.0,
+                linear_color_stop(hsla(0xffffff, 0.16), 0.0),
+                linear_color_stop(hsla(0xffffff, 0.0), 0.55),
+            ),
+        );
+        let hub_radius = theme::HUB_RADIUS * scale;
+        push(
+            circle_outline(center, hub_radius),
+            None,
+            linear_gradient(
+                180.0,
+                linear_color_stop(hsla(0x23232B, 0.94), 0.0),
+                linear_color_stop(hsla(0x0C0C11, 0.94), 1.0),
+            ),
+        );
+        push(
+            circle_outline(center, hub_radius + 3.0 * scale),
+            Some(2.0),
+            color(accent, 0.70).into(),
+        );
+
         let disc_size = theme::DISC_RADIUS * 2.0 * scale;
         let disc = div()
             .absolute()
@@ -519,11 +587,10 @@ impl Render for WheelView {
             .border_color(color(0xffffff, 0.10))
             .shadow_lg();
 
-        // --- slices canvas ---
         let canvas_el = canvas(
             move |_bounds, _window, _cx| (),
             move |_bounds, _unit, window, _cx| {
-                for (path, fill) in &paths {
+                for (path, fill) in &layers {
                     window.paint_path(path.clone(), *fill);
                 }
             },
@@ -531,89 +598,107 @@ impl Render for WheelView {
         .absolute()
         .inset_0();
 
-        // --- labels ---
         let label_radius = (theme::INNER_RADIUS + theme::OUTER_RADIUS) / 2.0 * scale;
         let mut labels = Vec::new();
-        for index in 0..count {
-            let mid = (index as f32 + 0.5) * TAU / count as f32;
-            let x = center + label_radius * mid.sin();
-            let y = center - label_radius * mid.cos();
-            let hovered = Some(index) == hover;
-            let label_rgba = if hovered {
-                color(0xffffff, 1.0)
-            } else {
-                color(0xffffff, 0.78)
-            };
-            let font_px = match wheel.slices[index].id {
+        for (index, slice) in wheel.slices.iter().enumerate() {
+            let hovered = hovered_index == Some(index);
+            let emphasis = if hovered { grow } else { 0.0 };
+            let angle = mid_angle(count, index);
+            let radius = label_radius + 4.0 * emphasis;
+            let (x, y) = (center + radius * angle.sin(), center - radius * angle.cos());
+            let base_size = match slice.id {
                 SliceId::Convert(_) => 15.0,
                 SliceId::Action(_) => 12.5,
             };
             labels.push(
                 div()
                     .absolute()
-                    .left(px(x - 40.0))
-                    .top(px(y - font_px))
-                    .w(px(80.0))
-                    .text_center()
-                    .text_color(label_rgba)
-                    .text_size(px(font_px * scale))
-                    .font_weight(
-                        if hovered || matches!(wheel.slices[index].id, SliceId::Convert(_)) {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        },
-                    )
-                    .child(wheel.slices[index].label.clone()),
+                    .left(px(x - 50.0))
+                    .top(px(y - 12.0))
+                    .w(px(100.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if hovered && is_light(accent) {
+                        color(0x1B1403, 0.92)
+                    } else {
+                        color(0xffffff, 0.78 + 0.22 * emphasis)
+                    })
+                    .text_size(px(base_size * scale * (1.0 + 0.06 * emphasis)))
+                    .font_weight(match slice.id {
+                        SliceId::Convert(_) => gpui::FontWeight::BOLD,
+                        SliceId::Action(_) => gpui::FontWeight::SEMIBOLD,
+                    })
+                    .child(slice.label.clone()),
             );
         }
 
-        // --- hub ---
-        let hub_size = (theme::INNER_RADIUS - 4.0) * 2.0 * scale;
-        let description = slice_description(&wheel, hover);
-        let hub = div()
+        let hub_width = hub_radius * 2.0 - 16.0 * scale;
+        let hub_text = div()
             .absolute()
-            .left(px(center - hub_size / 2.0))
-            .top(px(center - hub_size / 2.0))
-            .size(px(hub_size))
-            .rounded_full()
-            .bg(color(0x000000, 0.35))
+            .left(px(center - hub_radius))
+            .top(px(center - hub_radius))
+            .size(px(hub_radius * 2.0))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
+            .gap(px(2.0 * scale))
             .overflow_hidden()
             .child(
                 div()
-                    .w(px(hub_size - 16.0))
-                    .text_center()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(10.0 * scale))
-                    .text_color(color(0xffffff, 0.55))
-                    .child(description),
+                    .w(px(hub_width))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0 * scale))
+                    .text_size(px(9.5 * scale))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if hover.is_some() {
+                        color(0xffffff, 0.88)
+                    } else {
+                        color(0xffffff, 0.55)
+                    })
+                    .when(hover.is_none(), |this| {
+                        this.child(
+                            div()
+                                .text_color(color(accent, 1.0))
+                                .child(kind_glyph(wheel.kind)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(slice_description(&wheel, hover)),
+                    ),
             )
             .child(
                 div()
-                    .w(px(hub_size - 16.0))
+                    .w(px(hub_width))
                     .text_center()
-                    .text_ellipsis()
+                    .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(12.0 * scale))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color(0xffffff, 0.92))
                     .child(wheel.subject.clone()),
-            )
-            .when_some(wheel.empty_reason, |this, reason| {
-                this.child(
-                    div()
-                        .w(px(hub_size - 16.0))
-                        .text_center()
-                        .text_ellipsis()
-                        .text_size(px(9.0 * scale))
-                        .text_color(color(0xffffff, 0.50))
-                        .child(reason),
-                )
-            });
+            );
+
+        let reason = wheel.empty_reason.map(|reason| {
+            div()
+                .absolute()
+                .left(px(center - 105.0))
+                .top(px(center + (inner_radius + outer_radius) / 2.0 - 4.0))
+                .w(px(210.0))
+                .text_center()
+                .text_size(px(12.0 * scale))
+                .text_color(color(0xffffff, 0.70))
+                .child(reason)
+        });
 
         div()
             .relative()
@@ -624,7 +709,8 @@ impl Render for WheelView {
             .child(disc)
             .child(canvas_el)
             .children(labels)
-            .child(hub)
+            .child(hub_text)
+            .children(reason)
             .on_drag_move(cx.listener(Self::on_drag_move))
             .on_drop(cx.listener(Self::on_drop))
     }
@@ -637,9 +723,8 @@ mod tests {
     #[test]
     fn hit_test_counts() {
         for count in 1..=8 {
-            // each slice's mid-angle hits that slice
             for index in 0..count {
-                let angle = (index as f32 + 0.5) * std::f32::consts::TAU / count as f32;
+                let angle = mid_angle(count, index);
                 let offset = (100.0 * angle.sin(), -100.0 * angle.cos());
                 assert_eq!(
                     hit_test(offset, count),
@@ -652,42 +737,72 @@ mod tests {
 
     #[test]
     fn hit_test_wrap_and_boundaries() {
-        // just left of 12 o'clock is the LAST slice of 6
-        let left = hit_test((-1.0, -100.0), 6);
-        assert_eq!(left, Hit::Slice(5));
-        // just right of 12 is slice 0
+        assert_eq!(hit_test((-1.0, -100.0), 6), Hit::Slice(0));
         assert_eq!(hit_test((1.0, -100.0), 6), Hit::Slice(0));
-        // exact hub boundary
+        let just_before = TAU / 12.0 - 0.001;
+        assert_eq!(
+            hit_test((100.0 * just_before.sin(), -100.0 * just_before.cos()), 6),
+            Hit::Slice(0)
+        );
+        let just_after = TAU / 12.0 + 0.001;
+        assert_eq!(
+            hit_test((100.0 * just_after.sin(), -100.0 * just_after.cos()), 6),
+            Hit::Slice(1)
+        );
         assert_eq!(
             hit_test((0.0, -crate::theme::INNER_RADIUS + 0.5), 6),
             Hit::Hub
         );
-        // gap region between slices still resolves to a slice (half-open ranges)
-        let gap_angle = std::f32::consts::TAU / 6.0
-            - (crate::theme::GAP_PT * 0.5) / crate::theme::OUTER_RADIUS
-            - 0.0001;
-        assert_eq!(
-            hit_test((100.0 * gap_angle.sin(), -100.0 * gap_angle.cos()), 6),
-            Hit::Slice(0)
-        );
-        // overshoot (flick) still selects
         assert_eq!(hit_test((0.0, -500.0), 6), Hit::Slice(0));
-        // negatives
         assert_eq!(hit_test((-100.0, 0.0), 4), Hit::Slice(3));
-        // count 0 always hub
+        assert_eq!(hit_test((0.0, 100.0), 2), Hit::Slice(1));
         assert_eq!(hit_test((0.0, -300.0), 0), Hit::Hub);
     }
 
     #[test]
-    fn slice_arc_monotonic() {
+    fn slice_arc_spans_one_share() {
         for count in 1..=8 {
-            let (start0, end0) = slice_arc(count, 0);
-            assert!(start0 > 0.0 && end0 > start0);
-            let (_s, end_last) = slice_arc(count, count - 1);
-            assert!(end_last < std::f32::consts::TAU);
-            for i in 0..count {
-                let (s, e) = slice_arc(count, i);
-                assert!(e > s);
+            for index in 0..count {
+                let (start, end) = slice_arc(count, index);
+                assert!((end - start - TAU / count as f32).abs() < 1e-5);
+                assert!(((start + end) / 2.0 - mid_angle(count, index)).abs() < 1e-5);
+            }
+        }
+    }
+
+    fn polygon_area(points: &[(f32, f32)]) -> f32 {
+        let mut twice = 0.0;
+        for index in 0..points.len() {
+            let (x0, y0) = points[index];
+            let (x1, y1) = points[(index + 1) % points.len()];
+            twice += x0 * y1 - x1 * y0;
+        }
+        twice.abs() / 2.0
+    }
+
+    #[test]
+    fn sector_outline_stays_inside_nominal_sector_with_expected_area() {
+        let shape = SectorShape {
+            center: 220.0,
+            inner: theme::INNER_RADIUS,
+            outer: theme::OUTER_RADIUS,
+            corner: theme::SLICE_CORNER_RADIUS,
+            half_gap: theme::GAP_PT / 2.0,
+        };
+        for count in 2..=8usize {
+            for index in 0..count {
+                let (start, end) = slice_arc(count, index);
+                let outline = sector_outline(&shape, start, end);
+                for &(x, y) in &outline {
+                    let (dx, dy) = (x - 220.0, y - 220.0);
+                    let radius = dx.hypot(dy);
+                    assert!(radius >= shape.inner - 0.05 && radius <= shape.outer + 0.05);
+                    let angle = (dx.atan2(-dy) - start).rem_euclid(TAU);
+                    assert!(angle <= end - start + 1e-3, "c{count} i{index} angle");
+                }
+                let nominal = (end - start) / 2.0 * (shape.outer.powi(2) - shape.inner.powi(2));
+                let area = polygon_area(&outline);
+                assert!(area < nominal && area > nominal * 0.80, "c{count} area");
             }
         }
     }

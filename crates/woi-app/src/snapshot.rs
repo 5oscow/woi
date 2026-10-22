@@ -4,11 +4,11 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, SharedString, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    point, px, size,
+    Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use woi_core::Format;
 use woi_mac::{Modifier, ScreenPoint};
@@ -50,7 +50,33 @@ fn outputs(format: Format) -> Vec<Format> {
     }
 }
 
-fn capture(cx: &mut gpui::VisualTestAppContext, controller: &Rc<RefCell<Controller>>, out: &Path) {
+fn gradient_backdrop(width: u32, height: u32, from: [u8; 3], to: [u8; 3]) -> image::RgbaImage {
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        let t = (x + y) as f32 / (width + height).max(1) as f32;
+        let channel = |i: usize| (from[i] as f32 + (to[i] as f32 - from[i] as f32) * t) as u8;
+        image::Rgba([channel(0), channel(1), channel(2), 255])
+    })
+}
+
+fn composite(image: &image::RgbaImage, mut backdrop: image::RgbaImage) -> image::RgbaImage {
+    image::imageops::overlay(&mut backdrop, image, 0, 0);
+    backdrop
+}
+
+fn dark_backdrop(width: u32, height: u32) -> image::RgbaImage {
+    gradient_backdrop(width, height, [0x1B, 0x22, 0x30], [0x3B, 0x2F, 0x4A])
+}
+
+fn save(image: &image::RgbaImage, path: &Path) {
+    image.save(path).expect("png save");
+    println!("wrote {}", path.display());
+}
+
+fn capture(
+    cx: &mut gpui::VisualTestAppContext,
+    controller: &Rc<RefCell<Controller>>,
+    out: &Path,
+) -> image::RgbaImage {
     let handle = cx
         .update(|cx| {
             cx.open_window(
@@ -79,8 +105,20 @@ fn capture(cx: &mut gpui::VisualTestAppContext, controller: &Rc<RefCell<Controll
         })
         .expect("open_window");
     let image = cx.capture_screenshot(handle.into()).expect("screenshot");
-    image.save(out).expect("png save");
-    println!("wrote {}", out.display());
+    save(&image, out);
+    let (width, height) = (image.width(), image.height());
+    save(
+        &composite(&image, dark_backdrop(width, height)),
+        &out.with_extension("dark.png"),
+    );
+    save(
+        &composite(
+            &image,
+            gradient_backdrop(width, height, [0xE8, 0xEB, 0xF1], [0xE8, 0xEB, 0xF1]),
+        ),
+        &out.with_extension("light.png"),
+    );
+    image
 }
 
 pub fn run(out_dir: &Path) {
@@ -108,12 +146,20 @@ pub fn run(out_dir: &Path) {
         (radius * angle.sin(), -radius * angle.cos())
     };
 
+    let engine = woi_core::Engine::new();
+    let real_outputs: Arc<dyn Fn(Format) -> Vec<Format> + Send + Sync> = {
+        let engine = Arc::clone(&engine);
+        Arc::new(move |format| engine.outputs_for(format))
+    };
+    let synthetic_outputs: Arc<dyn Fn(Format) -> Vec<Format> + Send + Sync> = Arc::new(outputs);
+    let synthetic_cases = ["convert-1slice", "convert-8slices-hover0"];
+
     let cases: Vec<(&str, Vec<PathBuf>, WheelKind, Option<(f32, f32)>)> = vec![
         (
             "convert-heic-hover2",
             vec![heic],
             WheelKind::Convert,
-            Some(center_offset(2.5, 6.0)),
+            Some(center_offset(2.0, 6.0)),
         ),
         (
             "convert-multi-idle",
@@ -123,11 +169,12 @@ pub fn run(out_dir: &Path) {
         ),
         ("convert-empty", vec![empty_dir], WheelKind::Convert, None),
         ("tools-empty", vec![jpg.clone()], WheelKind::Tools, None),
+        ("actions-idle", vec![jpg.clone()], WheelKind::Actions, None),
         (
             "actions-hover-airdrop",
             vec![jpg.clone()],
             WheelKind::Actions,
-            Some(center_offset(4.5, 5.0)),
+            Some(center_offset(4.0, 5.0)),
         ),
         (
             "convert-1slice",
@@ -139,7 +186,7 @@ pub fn run(out_dir: &Path) {
             "convert-8slices-hover0",
             vec![jpg],
             WheelKind::Convert,
-            Some(center_offset(0.5, 8.0)),
+            Some(center_offset(0.0, 8.0)),
         ),
     ];
 
@@ -149,8 +196,14 @@ pub fn run(out_dir: &Path) {
         WheelKind::Actions => Modifier::Control,
     };
 
+    let mut captured = Vec::new();
     for (name, files, kind, hover_offset) in cases {
-        let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        let outputs_fn = if synthetic_cases.contains(&name) {
+            Arc::clone(&synthetic_outputs)
+        } else {
+            Arc::clone(&real_outputs)
+        };
+        let controller = Rc::new(RefCell::new(Controller::new(outputs_fn)));
         controller
             .borrow_mut()
             .update(Input::DragStarted { files, cursor });
@@ -163,8 +216,32 @@ pub fn run(out_dir: &Path) {
                 .borrow_mut()
                 .update(Input::PointerMoved { offset });
         }
-        capture(&mut cx, &controller, &out_dir.join(format!("{name}.png")));
+        captured.push(capture(
+            &mut cx,
+            &controller,
+            &out_dir.join(format!("{name}.png")),
+        ));
     }
+
+    let columns = 4u32;
+    let rows = (captured.len() as u32).div_ceil(columns);
+    let tile = theme::WINDOW_SIZE as u32;
+    let (sheet_width, sheet_height) = (
+        tile.max(captured[0].width()) * columns,
+        tile.max(captured[0].height()) * rows,
+    );
+    let mut sheet = dark_backdrop(sheet_width, sheet_height);
+    for (index, image) in captured.iter().enumerate() {
+        let column = index as u32 % columns;
+        let row = index as u32 / columns;
+        image::imageops::overlay(
+            &mut sheet,
+            image,
+            i64::from(column * image.width()),
+            i64::from(row * image.height()),
+        );
+    }
+    save(&sheet, &out_dir.join("contact-sheet.png"));
 }
 
 fn webp_fixture(dir: &Path) -> PathBuf {
