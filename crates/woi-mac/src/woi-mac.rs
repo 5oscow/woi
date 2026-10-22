@@ -94,20 +94,62 @@ fn drag_pasteboard() -> Option<objc2::rc::Retained<NSPasteboard>> {
     unsafe { Some(NSPasteboard::pasteboardWithName(NSPasteboardNameDrag)) }
 }
 
-/// File paths from the drag pasteboard (`NSFilenamesPboardType`); empty if none.
+/// File paths from the drag pasteboard: `NSFilenamesPboardType` first, then
+/// each item's `public.file-url` (percent-decoded via NSURL.path), deduplicated.
 pub fn read_drag_pasteboard_files() -> Vec<PathBuf> {
     let Some(pasteboard) = drag_pasteboard() else {
         return Vec::new();
     };
     let type_name = NSString::from_str("NSFilenamesPboardType");
-    let Some(list) = pasteboard.propertyListForType(&type_name) else {
-        return Vec::new();
+    if let Some(list) = pasteboard.propertyListForType(&type_name) {
+        let files = unsafe { objc2::rc::Retained::cast_unchecked::<NSArray<NSString>>(list) };
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|name| PathBuf::from(name.to_string()))
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    let url_type = NSString::from_str("public.file-url");
+    let mut paths = Vec::new();
+    if let Some(items) = pasteboard.pasteboardItems() {
+        for item in items.iter() {
+            if let Some(url_string) = item.stringForType(&url_type)
+                && let Some(path) = file_url_path(&url_string.to_string())
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// `file:///path%20with%20spaces` -> `/path with spaces` (percent-decoded).
+pub fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let after_host = match rest.find('/') {
+        Some(index) => &rest[index..],
+        None => return Some(PathBuf::from("/")),
     };
-    let files = unsafe { objc2::rc::Retained::cast_unchecked::<NSArray<NSString>>(list) };
-    files
-        .iter()
-        .map(|name| PathBuf::from(name.to_string()))
-        .collect()
+    let path = after_host.to_string();
+    let mut decoded = Vec::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                decoded.push((hi * 16 + lo) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(decoded).ok().map(PathBuf::from)
 }
 
 // ==== drag.rs: pure tracker logic ====
@@ -134,7 +176,6 @@ enum State {
         baseline_cursor: ScreenPoint,
     },
     Dragging {
-        held_at_start: ModifierState,
         previous: ModifierState,
     },
     Ignored,
@@ -203,7 +244,6 @@ impl DragTracker {
                         Vec::new()
                     } else {
                         self.state = State::Dragging {
-                            held_at_start: sample.modifiers,
                             previous: sample.modifiers,
                         };
                         vec![DragEvent::Started {
@@ -215,10 +255,7 @@ impl DragTracker {
                     Vec::new()
                 }
             }
-            State::Dragging {
-                held_at_start,
-                previous,
-            } => {
+            State::Dragging { previous } => {
                 if !sample.primary_button_down {
                     self.state = State::Idle;
                     return vec![DragEvent::Ended {
@@ -227,27 +264,13 @@ impl DragTracker {
                 }
                 let mut events = Vec::new();
                 for modifier in MODIFIER_ORDER {
-                    let (now, was, held) = match modifier {
-                        Modifier::Shift => {
-                            (sample.modifiers.shift, previous.shift, held_at_start.shift)
-                        }
-                        Modifier::Command => (
-                            sample.modifiers.command,
-                            previous.command,
-                            held_at_start.command,
-                        ),
-                        Modifier::Control => (
-                            sample.modifiers.control,
-                            previous.control,
-                            held_at_start.control,
-                        ),
-                        Modifier::Option => (
-                            sample.modifiers.option,
-                            previous.option,
-                            held_at_start.option,
-                        ),
+                    let (now, was) = match modifier {
+                        Modifier::Shift => (sample.modifiers.shift, previous.shift),
+                        Modifier::Command => (sample.modifiers.command, previous.command),
+                        Modifier::Control => (sample.modifiers.control, previous.control),
+                        Modifier::Option => (sample.modifiers.option, previous.option),
                     };
-                    if now && !was && !held {
+                    if now && !was {
                         events.push(DragEvent::ModifierPressed {
                             modifier,
                             cursor: sample.cursor,
@@ -268,6 +291,12 @@ impl DragTracker {
 }
 
 // ==== monitor.rs: global monitor + poll thread ====
+
+fn lock_shared(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 struct Shared {
     stop: bool,
@@ -301,14 +330,14 @@ impl DragMonitor {
         let force_poll = std::env::var_os("WOI_FORCE_POLL").is_some();
         let monitor = if force_poll {
             log::warn!("WOI_FORCE_POLL set: self-arming poller mode");
-            shared.0.lock().unwrap().poll_mode = true;
+            lock_shared(&shared.0).poll_mode = true;
             None
         } else {
             let block = RcBlock::new({
                 let shared = Arc::clone(&shared);
                 move |_event: NonNull<NSEvent>| {
                     let sample = sample_input();
-                    let mut guard = shared.0.lock().unwrap();
+                    let mut guard = lock_shared(&shared.0);
                     guard.pending_arm = Some(sample);
                     shared.1.notify_one();
                 }
@@ -319,13 +348,12 @@ impl DragMonitor {
             );
             if monitor.is_none() {
                 log::error!("global mouse monitor unavailable; falling back to 30 Hz poller");
-                shared.0.lock().unwrap().poll_mode = true;
+                lock_shared(&shared.0).poll_mode = true;
             }
             monitor.map(|m| unsafe {
                 objc2::rc::Retained::cast_unchecked::<objc2_foundation::NSObject>(m)
             })
         };
-        let _ = &monitor; // retained until Drop
         Ok(DragMonitor {
             monitor,
             shared,
@@ -343,7 +371,7 @@ fn poll_loop(sender: async_channel::Sender<DragEvent>, shared: Arc<(Mutex<Shared
     let mut previous_button_down = false;
     loop {
         {
-            let mut guard = shared.0.lock().unwrap();
+            let mut guard = lock_shared(&shared.0);
             if guard.stop {
                 return;
             }
@@ -357,7 +385,7 @@ fn poll_loop(sender: async_channel::Sender<DragEvent>, shared: Arc<(Mutex<Shared
             }
         }
         let sample = sample_input();
-        if shared.0.lock().unwrap().poll_mode {
+        if lock_shared(&shared.0).poll_mode {
             if sample.primary_button_down && !previous_button_down && !tracker.is_armed() {
                 tracker.arm(&sample);
             }
@@ -379,7 +407,7 @@ fn poll_loop(sender: async_channel::Sender<DragEvent>, shared: Arc<(Mutex<Shared
 impl Drop for DragMonitor {
     fn drop(&mut self) {
         {
-            let mut guard = self.shared.0.lock().unwrap();
+            let mut guard = lock_shared(&self.shared.0);
             guard.stop = true;
             self.shared.1.notify_all();
         }
@@ -476,6 +504,33 @@ impl Panel {
 
     pub fn hide(&self) {
         self.window.orderOut(None);
+    }
+
+    /// Keep the window ordered-in but invisible and click-through. (An
+    /// off-screen origin is clamped back on-screen by AppKit, so alpha is the
+    /// only workable park strategy.)
+    pub fn park(&self) {
+        self.window.setAlphaValue(0.0);
+        self.window.setIgnoresMouseEvents(true);
+        self.window.orderFrontRegardless();
+    }
+
+    /// Show at `center` without changing ordering (for parked windows).
+    pub fn show_moved(&self, center: ScreenPoint) {
+        let frame = self.window.frame();
+        let primary_height = primary_screen_height();
+        self.window.setAlphaValue(1.0);
+        self.window.setIgnoresMouseEvents(false);
+        self.window.setFrameOrigin(NSPoint::new(
+            center.x - frame.size.width / 2.0,
+            primary_height - center.y - frame.size.height / 2.0,
+        ));
+    }
+
+    /// Parked-position inverse of `show_moved`.
+    pub fn hide_moved(&self) {
+        self.window.setAlphaValue(0.0);
+        self.window.setIgnoresMouseEvents(true);
     }
 
     pub fn is_visible(&self) -> bool {
@@ -689,6 +744,43 @@ mod tests {
                 .update(&drag_sample(true, 6, 60.0, 0.0, mods), files)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn start_held_modifier_repress_emits() {
+        let mut tracker = DragTracker::new();
+        let mods = ModifierState {
+            shift: true,
+            ..Default::default()
+        };
+        tracker.arm(&drag_sample(true, 5, 0.0, 0.0, mods));
+        tracker.update(&drag_sample(true, 6, 50.0, 0.0, mods), files);
+        // release shift mid-drag, then press again -> must emit
+        tracker.update(
+            &drag_sample(true, 6, 60.0, 0.0, ModifierState::default()),
+            files,
+        );
+        let events = tracker.update(&drag_sample(true, 6, 60.0, 0.0, mods), files);
+        assert!(matches!(
+            events.as_slice(),
+            [DragEvent::ModifierPressed {
+                modifier: Modifier::Shift,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn file_url_parsing() {
+        assert_eq!(
+            file_url_path("file:///tmp/a%20b.png"),
+            Some(PathBuf::from("/tmp/a b.png"))
+        );
+        assert_eq!(
+            file_url_path("file:///p%C3%A9tala.png"),
+            Some(PathBuf::from("/pétala.png"))
+        );
+        assert_eq!(file_url_path("https://x/y"), None);
     }
 
     #[test]
