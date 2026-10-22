@@ -12,7 +12,8 @@ use gpui::{
 use woi_core::Format;
 
 use crate::controller::{Controller, WheelKind};
-use crate::theme;
+use crate::theme::{self, color, shift_light};
+use gpui::Rgba;
 
 #[derive(Clone, Debug)]
 pub struct Slice {
@@ -340,7 +341,7 @@ impl Render for WheelView {
 
         // --- slice paths ---
         let grow = self.hover_grow * 8.0;
-        let paths: Vec<(gpui::Path<Pixels>, u32)> = (0..count)
+        let paths: Vec<(gpui::Path<Pixels>, Rgba)> = (0..count)
             .map(|index| {
                 let (mut start, mut end) = slice_arc(count, index);
                 let inner = theme::INNER_RADIUS * scale;
@@ -350,12 +351,11 @@ impl Render for WheelView {
                     outer += grow;
                 }
                 let fill = if !wheel.slices[index].enabled {
-                    0xffffff08
+                    color(0xffffff, 0.03)
                 } else if hovered {
-                    // blend accent toward lighter? use accent at 92% alpha
-                    accent | 0xea000000
+                    color(accent, 0.92)
                 } else {
-                    0xffffff0f
+                    color(0xffffff, 0.06)
                 };
                 // hover edge highlight: stroke-ish handled by fill accent
                 let _ = (&mut start, &mut end);
@@ -372,17 +372,17 @@ impl Render for WheelView {
             .top(px(center - disc_size / 2.0))
             .size(px(disc_size))
             .rounded_full()
-            .bg(rgba(0x12121acc))
+            .bg(color(0x101016, 0.82))
             .border_1()
-            .border_color(rgba(0xffffff1f))
+            .border_color(color(0xffffff, 0.10))
             .shadow_lg();
 
         // --- slices canvas ---
         let canvas_el = canvas(
             move |_bounds, _window, _cx| (),
             move |_bounds, _unit, window, _cx| {
-                for (path, color) in &paths {
-                    window.paint_path(path.clone(), rgba(*color));
+                for (path, fill) in &paths {
+                    window.paint_path(path.clone(), *fill);
                 }
             },
         )
@@ -397,7 +397,11 @@ impl Render for WheelView {
             let x = center + label_radius * mid.sin();
             let y = center - label_radius * mid.cos();
             let hovered = Some(index) == hover;
-            let color = if hovered { 0xffffffff } else { 0xffffffd9 };
+            let label_rgba = if hovered {
+                color(0xffffff, 1.0)
+            } else {
+                color(0xffffff, 0.78)
+            };
             let font_px = match wheel.slices[index].id {
                 SliceId::Convert(_) => 15.0,
                 SliceId::Action(_) => 12.5,
@@ -409,7 +413,7 @@ impl Render for WheelView {
                     .top(px(y - font_px))
                     .w(px(80.0))
                     .text_center()
-                    .text_color(rgb(color))
+                    .text_color(label_rgba)
                     .text_size(px(font_px * scale))
                     .font_weight(
                         if hovered || matches!(wheel.slices[index].id, SliceId::Convert(_)) {
@@ -431,28 +435,40 @@ impl Render for WheelView {
             .top(px(center - hub_size / 2.0))
             .size(px(hub_size))
             .rounded_full()
-            .bg(rgba(0x00000059))
+            .bg(color(0x000000, 0.35))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
+            .overflow_hidden()
             .child(
                 div()
+                    .w(px(hub_size - 16.0))
+                    .text_center()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_size(px(10.0 * scale))
-                    .text_color(rgba(0xffffff8c))
+                    .text_color(color(0xffffff, 0.55))
                     .child(description),
             )
             .child(
                 div()
+                    .w(px(hub_size - 16.0))
+                    .text_center()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_size(px(12.0 * scale))
-                    .text_color(rgba(0xffffffe6))
+                    .text_color(color(0xffffff, 0.92))
                     .child(wheel.subject.clone()),
             )
             .when_some(wheel.empty_reason, |this, reason| {
                 this.child(
                     div()
+                        .w(px(hub_size - 16.0))
+                        .text_center()
+                        .text_ellipsis()
                         .text_size(px(9.0 * scale))
-                        .text_color(rgba(0xffffff80))
+                        .text_color(color(0xffffff, 0.50))
                         .child(reason),
                 )
             });

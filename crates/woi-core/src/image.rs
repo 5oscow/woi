@@ -34,6 +34,7 @@ impl ImageIoBackend {
         let mut encodes = probe(true);
         decodes.insert(Format::Webp);
         decodes.insert(Format::Svg);
+        encodes.remove(&Format::Gif); // GIF encode exists on macOS but is not a woi target
         encodes.insert(Format::Webp);
         ImageIoBackend { decodes, encodes }
     }
