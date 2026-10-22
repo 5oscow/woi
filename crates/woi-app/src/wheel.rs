@@ -6,13 +6,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px,
+    Background, Context, Path, PathBuilder, Pixels, Point, Render, Rgba, SharedString, Window,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use woi_core::Format;
 
 use crate::controller::{Controller, WheelKind};
-use crate::theme::{self, color};
-use gpui::Rgba;
+use crate::theme::{self, color, hsla, shift_light};
 
 #[derive(Clone, Debug)]
 pub struct Slice {
@@ -280,31 +280,153 @@ impl WheelView {
     }
 }
 
-/// Tessellated annular sector (outer radius may grow when hovered).
-fn sector_path(start: f32, end: f32, inner: f32, outer: f32, center: f32) -> PathBuilder {
-    let mut builder = PathBuilder::fill();
-    const SEGMENTS: usize = 40;
-    for i in 0..=SEGMENTS {
-        let angle = start + (end - start) * i as f32 / SEGMENTS as f32;
-        let point = point(
-            px(center + outer * angle.sin()),
-            px(center - outer * angle.cos()),
-        );
-        if i == 0 {
-            builder.move_to(point);
+/// Adaptive arc tessellation (~1.5 pt chord, min 3 segments).
+fn arc_segments(radius: f32, span: f32) -> usize {
+    ((radius * span.abs()) / 1.5).ceil().max(3.0) as usize
+}
+
+fn polar(center: f32, radius: f32, angle: f32) -> Point<Pixels> {
+    point(
+        px(center + radius * angle.sin()),
+        px(center - radius * angle.cos()),
+    )
+}
+
+fn push_arc(builder: &mut PathBuilder, center: f32, radius: f32, a0: f32, a1: f32, first: bool) {
+    let segs = arc_segments(radius, a1 - a0);
+    for i in 0..=segs {
+        let angle = a0 + (a1 - a0) * i as f32 / segs as f32;
+        let p = polar(center, radius, angle);
+        if first && i == 0 {
+            builder.move_to(p);
         } else {
-            builder.line_to(point);
+            builder.line_to(p);
         }
     }
-    for i in (0..=SEGMENTS).rev() {
-        let angle = start + (end - start) * i as f32 / SEGMENTS as f32;
-        builder.line_to(point(
-            px(center + inner * angle.sin()),
-            px(center - inner * angle.cos()),
-        ));
+}
+
+/// Fillet arc of radius `rc` between direction d0->d1 turning at `corner`,
+/// in the local 90° tangent frame at an annular-sector corner.
+/// `rad_out` is the outward radial unit dir at the corner angle,
+/// `tan_cw` the clockwise tangential unit dir.
+fn fillet(
+    builder: &mut PathBuilder,
+    center: f32,
+    corner: (f32, f32),
+    from: (f32, f32),
+    to: (f32, f32),
+    rc: f32,
+) {
+    // tangent points: `rc` back along `from`, `rc` forward along `to`
+    let t1 = (corner.0 - from.0 * rc, corner.1 - from.1 * rc);
+    let t2 = (corner.0 + to.0 * rc, corner.1 + to.1 * rc);
+    builder.line_to(point(px(t1.0), px(t1.1)));
+    // quadratic-ish arc via few line segments around center = corner - from*rc + to*rc
+    let c = (
+        corner.0 - from.0 * rc + to.0 * rc,
+        corner.1 - from.1 * rc + to.1 * rc,
+    );
+    let segs = 4;
+    let a0 = (t1.0 - c.0).atan2(-(t1.1 - c.1));
+    let mut a1 = (t2.0 - c.0).atan2(-(t2.1 - c.1));
+    while a1 <= a0 {
+        a1 += TAU;
     }
-    builder.close();
-    builder
+    if a1 - a0 > TAU * 0.75 {
+        a1 = a0 + (a1 - a0 - TAU);
+    }
+    for i in 1..=segs {
+        let a = a0 + (a1 - a0) * i as f32 / segs as f32;
+        builder.line_to(point(px(c.0 + rc * a.sin()), px(c.1 - rc * a.cos())));
+    }
+}
+
+/// Rounded annular sector: `rc` fillets at all 4 corners (count>1) or a plain
+/// ring (count==1). `radial_outset` widens the shape by `expand` pt outward.
+fn rounded_sector_path(
+    start: f32,
+    end: f32,
+    inner: f32,
+    outer: f32,
+    center: f32,
+    rc: f32,
+    expand: f32,
+    full_ring: bool,
+) -> PathBuilder {
+    let inner = (inner - expand).max(4.0);
+    let outer = outer + expand;
+    let mut builder = PathBuilder::fill();
+    if full_ring {
+        builder.move_to(polar(center, outer, 0.0));
+        push_arc(&mut builder, center, outer, 0.0, TAU, false);
+        builder.close();
+        builder.move_to(polar(center, inner, 0.0));
+        push_arc(&mut builder, center, inner, 0.0, TAU, false);
+        builder.close();
+        return builder;
+    }
+    let rc = rc
+        .min((outer - inner) / 2.5)
+        .min((end - start) * inner / 3.0);
+    // corner points
+    let dir = |a: f32| (a.sin(), -a.cos()); // radial outward unit
+    let tan = |a: f32| (a.cos(), a.sin()); // clockwise tangent unit
+    let pt = |r: f32, a: f32| (center + r * a.sin(), center - r * a.cos());
+    let mut builder2 = PathBuilder::fill();
+    // start slightly after first fillet's tangent point on outer arc
+    let (os, oe, is_, ie) = (
+        pt(outer, start),
+        pt(outer, end),
+        pt(inner, start),
+        pt(inner, end),
+    );
+    // move to outer@start fillet end (along arc)
+    let t_start = (os.0 + tan(start).0 * rc, os.1 + tan(start).1 * rc);
+    builder2.move_to(point(px(t_start.0), px(t_start.1)));
+    // outer arc start->end inset by angular fillet
+    let inset = (rc / outer).min((end - start) / 3.0);
+    push_arc(
+        &mut builder2,
+        center,
+        outer,
+        start + inset,
+        end - inset,
+        false,
+    );
+    // fillet at outer@end
+    fillet(&mut builder2, center, oe, tan(end), dir(end), rc);
+    // radial edge down to inner@end fillet
+    let _ = is_;
+    fillet(
+        &mut builder2,
+        center,
+        ie,
+        (dir(end).0 * -1.0, dir(end).1 * -1.0),
+        (tan(end).0 * -1.0, tan(end).1 * -1.0),
+        rc,
+    );
+    // inner arc end->start (reversed)
+    let inner_inset = (rc / inner).min((end - start) / 3.0);
+    push_arc(
+        &mut builder2,
+        center,
+        inner,
+        end - inner_inset,
+        start + inner_inset,
+        false,
+    );
+    // fillet at inner@start
+    fillet(
+        &mut builder2,
+        center,
+        is_,
+        (tan(start).0 * -1.0, tan(start).1 * -1.0),
+        dir(start),
+        rc,
+    );
+    builder2.close();
+    let _ = builder;
+    builder2
 }
 
 impl Render for WheelView {
@@ -340,7 +462,7 @@ impl Render for WheelView {
 
         // --- slice paths ---
         let grow = self.hover_grow * 8.0;
-        let paths: Vec<(gpui::Path<Pixels>, Rgba)> = (0..count)
+        let paths: Vec<(gpui::Path<Pixels>, Background)> = (0..count)
             .map(|index| {
                 let (mut start, mut end) = slice_arc(count, index);
                 let inner = theme::INNER_RADIUS * scale;
@@ -349,16 +471,37 @@ impl Render for WheelView {
                 if hovered {
                     outer += grow;
                 }
-                let fill = if !wheel.slices[index].enabled {
-                    color(0xffffff, 0.03)
+                let fill: Background = if !wheel.slices[index].enabled {
+                    color(0xffffff, 0.03).into()
                 } else if hovered {
-                    color(accent, 0.92)
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(hsla(shift_light(accent, 0.12), 0.96), 0.0),
+                        linear_color_stop(hsla(accent, 0.88), 1.0),
+                    )
                 } else {
-                    color(0xffffff, 0.06)
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(hsla(0xffffff, 0.10), 0.0),
+                        linear_color_stop(hsla(0xffffff, 0.04), 1.0),
+                    )
                 };
                 // hover edge highlight: stroke-ish handled by fill accent
                 let _ = (&mut start, &mut end);
-                (sector_path(start, end, inner, outer, center).build(), fill)
+                (
+                    rounded_sector_path(
+                        start,
+                        end,
+                        inner,
+                        outer,
+                        center,
+                        theme::SLICE_CORNER_RADIUS,
+                        0.0,
+                        count == 1,
+                    )
+                    .build(),
+                    fill,
+                )
             })
             .filter_map(|(path, fill)| path.ok().map(|path| (path, fill)))
             .collect();
