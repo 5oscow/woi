@@ -1,0 +1,536 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+use crate::backend::{Backend, Control, Error};
+use crate::format::{Format, detect};
+use crate::outputs::curated;
+
+/// A single conversion request.
+pub struct Job {
+    /// File to convert; must exist and be a regular file.
+    pub input: PathBuf,
+    /// Target format.
+    pub to: Format,
+    /// Destination directory; defaults to the input's parent.
+    pub output_dir: Option<PathBuf>,
+}
+
+/// Progress reported on a job's channel. Every job sends exactly one terminal
+/// message (`Done`, `Failed`, or `Cancelled`), after which the channel closes.
+pub enum Progress {
+    /// Fraction of work complete, `0.0`–`1.0`.
+    Fraction(f32),
+    /// Finished; the produced file.
+    Done(PathBuf),
+    /// Failed; human-readable reason.
+    Failed(String),
+    /// The job was cancelled.
+    Cancelled,
+}
+
+/// Handle to a running job.
+pub struct JobHandle {
+    /// Stream of [`Progress`] updates; closed after the terminal message.
+    pub progress: async_channel::Receiver<Progress>,
+    cancel: Arc<AtomicBool>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl JobHandle {
+    /// Request cancellation. The job emits [`Progress::Cancelled`] and stops.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The conversion engine. Cheap to construct; all heavy work happens on
+/// per-job threads capped by a counting semaphore.
+pub struct Engine {
+    backends: Vec<Arc<dyn Backend>>,
+    permit_tx: async_channel::Sender<()>,
+    permit_rx: async_channel::Receiver<()>,
+    temp_seq: std::sync::atomic::AtomicU64,
+}
+
+impl Engine {
+    /// Register the built-in backends and probe system capabilities.
+    pub fn new() -> Arc<Engine> {
+        Self::with_backends(vec![
+            Arc::new(crate::image::ImageIoBackend::new()),
+            Arc::new(crate::subtitle::SubtitleBackend),
+            Arc::new(crate::archive::ArchiveBackend),
+        ])
+    }
+
+    pub(crate) fn with_backends(backends: Vec<Arc<dyn Backend>>) -> Arc<Engine> {
+        let capacity = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (permit_tx, permit_rx) = async_channel::bounded(capacity);
+        Arc::new(Engine {
+            backends,
+            permit_tx,
+            permit_rx,
+            temp_seq: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Wheel order for `input`: the curated list intersected with what a
+    /// registered backend can do, then any other supported targets. Never
+    /// includes `input` itself.
+    pub fn outputs_for(&self, input: Format) -> Vec<Format> {
+        let mut outputs: Vec<Format> = curated(input)
+            .iter()
+            .copied()
+            .filter(|to| self.can_convert(input, *to))
+            .collect();
+        for to in Format::ALL {
+            if to != input && !outputs.contains(&to) && self.can_convert(input, to) {
+                outputs.push(to);
+            }
+        }
+        outputs
+    }
+
+    /// Whether any registered backend can convert `from` to `to`.
+    pub fn can_convert(&self, from: Format, to: Format) -> bool {
+        self.backends.iter().any(|b| b.can_convert(from, to))
+    }
+
+    /// Run a job on its own OS thread. Concurrency is capped at
+    /// `available_parallelism`; extra jobs wait for a permit.
+    pub fn spawn(self: &Arc<Engine>, job: Job) -> JobHandle {
+        let (tx, rx) = async_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let engine = Arc::clone(self);
+            let cancel = Arc::clone(&cancel);
+            move || engine.run(job, tx, cancel)
+        });
+        JobHandle {
+            progress: rx,
+            cancel,
+            _thread: Some(thread),
+        }
+    }
+
+    fn run(&self, job: Job, tx: async_channel::Sender<Progress>, cancel: Arc<AtomicBool>) {
+        let _acquire = self.permit_tx.send_blocking(());
+        let result = catch_unwind(AssertUnwindSafe(|| self.execute(&job, &tx, &cancel)));
+        let _ = self.permit_rx.try_recv();
+        let terminal = match result {
+            Ok(Ok(path)) => Progress::Done(path),
+            Ok(Err(Error::Cancelled)) => Progress::Cancelled,
+            Ok(Err(err)) => Progress::Failed(err.to_string()),
+            Err(_) => Progress::Failed("backend panicked".to_string()),
+        };
+        let _ = tx.send_blocking(terminal);
+    }
+
+    fn execute(
+        &self,
+        job: &Job,
+        tx: &async_channel::Sender<Progress>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<PathBuf, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let metadata = std::fs::metadata(&job.input).map_err(Error::Io)?;
+        if !metadata.is_file() {
+            return Err(Error::Backend("input is not a regular file".into()));
+        }
+        let from = detect(&job.input).ok_or(Error::Unsupported)?;
+        let backend = self
+            .backends
+            .iter()
+            .find(|b| b.can_convert(from, job.to))
+            .ok_or(Error::Unsupported)?;
+        let dir = job
+            .output_dir
+            .clone()
+            .or_else(|| job.input.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir).map_err(Error::Io)?;
+        let tmp = self.unique_temp_path(&job.input, job.to.extension(), &dir);
+        let ctl = Control::new(Arc::clone(cancel), tx.clone());
+        let result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+        match result {
+            Ok(()) if cancel.load(Ordering::Relaxed) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(Error::Cancelled)
+            }
+            Ok(()) => link_unique(&tmp, &job.input, job.to.extension(), &dir),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Stem used for output names: `a.tar.gz` → `a`, everything else → file stem.
+fn output_stem(input: &Path) -> String {
+    let name = input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let stem = name
+        .strip_suffix(".tar.gz")
+        .unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(s, _)| s));
+    if stem.is_empty() { name } else { stem }.to_string()
+}
+
+fn output_candidate(stem: &str, ext: &str, dir: &Path, index: u32) -> PathBuf {
+    let name = if index == 0 {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem} {}.{ext}", index + 1)
+    };
+    dir.join(name)
+}
+
+/// `<stem>.<ext>` beside the input (or in `dir`), with `" 2"`, `" 3"`, …
+/// appended when the name is taken.
+pub fn unique_output_path(input: &Path, ext: &str, dir: Option<&Path>) -> PathBuf {
+    let dir = dir
+        .map(Path::to_path_buf)
+        .or_else(|| input.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = output_stem(input);
+    for index in 0.. {
+        let candidate = output_candidate(&stem, ext, &dir, index);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+impl Engine {
+    /// `.<stem>.<ext>.woi-part` in `dir`, made unique across concurrent jobs
+    /// by a per-engine sequence number.
+    fn unique_temp_path(&self, input: &Path, ext: &str, dir: &Path) -> PathBuf {
+        let stem = output_stem(input);
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        dir.join(format!(".{stem}.{ext}.{seq}.woi-part"))
+    }
+}
+
+/// Atomically move `tmp` to a unique final name. `link`+`unlink` gives
+/// no-clobber semantics: concurrent jobs racing for the same name each win a
+/// different slot.
+fn link_unique(tmp: &Path, input: &Path, ext: &str, dir: &Path) -> Result<PathBuf, Error> {
+    let stem = output_stem(input);
+    for index in 0.. {
+        let candidate = output_candidate(&stem, ext, dir, index);
+        match std::fs::hard_link(tmp, &candidate) {
+            Ok(()) => {
+                std::fs::remove_file(tmp).map_err(Error::Io)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                let _ = std::fs::remove_file(tmp);
+                return Err(Error::Io(err));
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[test]
+    fn unique_output_path_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("photo.png");
+        std::fs::write(&input, b"x").unwrap();
+        assert_eq!(
+            unique_output_path(&input, "jpg", None),
+            dir.path().join("photo.jpg")
+        );
+        std::fs::write(dir.path().join("photo.jpg"), b"").unwrap();
+        std::fs::write(dir.path().join("photo 2.jpg"), b"").unwrap();
+        assert_eq!(
+            unique_output_path(&input, "jpg", None),
+            dir.path().join("photo 3.jpg")
+        );
+    }
+
+    #[test]
+    fn unique_output_path_dir_override_and_no_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let input = dir.path().join("LICENSE");
+        std::fs::write(&input, b"x").unwrap();
+        assert_eq!(
+            unique_output_path(&input, "txt", Some(other.path())),
+            other.path().join("LICENSE.txt")
+        );
+    }
+
+    #[test]
+    fn output_stem_tar_gz() {
+        assert_eq!(output_stem(Path::new("/a/b/x.tar.gz")), "x");
+        assert_eq!(output_stem(Path::new("/a/b/x.png")), "x");
+    }
+
+    struct WriteBackend;
+
+    impl Backend for WriteBackend {
+        fn name(&self) -> &'static str {
+            "write-test"
+        }
+
+        fn can_convert(&self, from: Format, to: Format) -> bool {
+            from == Format::Txt && to == Format::Png
+        }
+
+        fn convert(
+            &self,
+            _input: &Path,
+            _from: Format,
+            _to: Format,
+            output: &Path,
+            ctl: &Control,
+        ) -> Result<(), Error> {
+            ctl.report(0.5);
+            std::fs::write(output, b"png-bytes").map_err(Error::Io)
+        }
+    }
+
+    fn collect(handle: &JobHandle) -> Vec<Progress> {
+        let mut events = Vec::new();
+        while let Ok(p) = handle.progress.recv_blocking() {
+            events.push(p);
+        }
+        events
+    }
+
+    fn terminal(events: &[Progress]) -> &Progress {
+        events.last().expect("no progress events")
+    }
+
+    #[test]
+    fn job_done_emits_exactly_one_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("note.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(WriteBackend)]);
+        let handle = engine.spawn(Job {
+            input,
+            to: Format::Png,
+            output_dir: None,
+        });
+        let events = collect(&handle);
+        assert!(matches!(terminal(&events), Progress::Done(_)));
+        if let Progress::Done(path) = terminal(&events) {
+            assert_eq!(std::fs::read(path).unwrap(), b"png-bytes");
+        }
+    }
+
+    struct SpinBackend;
+
+    impl Backend for SpinBackend {
+        fn name(&self) -> &'static str {
+            "spin"
+        }
+
+        fn can_convert(&self, _from: Format, _to: Format) -> bool {
+            true
+        }
+
+        fn convert(
+            &self,
+            _input: &Path,
+            _from: Format,
+            _to: Format,
+            output: &Path,
+            ctl: &Control,
+        ) -> Result<(), Error> {
+            std::fs::write(output, b"partial").map_err(Error::Io)?;
+            while !ctl.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(Error::Cancelled)
+        }
+    }
+
+    #[test]
+    fn cancelled_job_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("note.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(SpinBackend)]);
+        let handle = engine.spawn(Job {
+            input: input.clone(),
+            to: Format::Png,
+            output_dir: None,
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        handle.cancel();
+        let events = collect(&handle);
+        assert!(matches!(terminal(&events), Progress::Cancelled));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("woi-part"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    struct PanicBackend;
+
+    impl Backend for PanicBackend {
+        fn name(&self) -> &'static str {
+            "panic"
+        }
+
+        fn can_convert(&self, _from: Format, _to: Format) -> bool {
+            true
+        }
+
+        fn convert(
+            &self,
+            _: &Path,
+            _: Format,
+            _: Format,
+            _: &Path,
+            _: &Control,
+        ) -> Result<(), Error> {
+            panic!("boom");
+        }
+    }
+
+    #[test]
+    fn panicking_backend_reports_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("note.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(PanicBackend)]);
+        let handle = engine.spawn(Job {
+            input,
+            to: Format::Png,
+            output_dir: None,
+        });
+        let events = collect(&handle);
+        assert!(matches!(terminal(&events), Progress::Failed(_)));
+    }
+
+    #[test]
+    fn concurrent_jobs_do_not_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("note.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(WriteBackend)]);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                engine.spawn(Job {
+                    input: input.clone(),
+                    to: Format::Png,
+                    output_dir: None,
+                })
+            })
+            .collect();
+        let mut paths = std::collections::HashSet::new();
+        for handle in &handles {
+            let events = collect(handle);
+            if let Progress::Done(path) = terminal(&events) {
+                assert!(paths.insert(path.clone()));
+                assert_eq!(std::fs::read(path).unwrap(), b"png-bytes");
+            } else {
+                panic!("expected Done");
+            }
+        }
+        assert_eq!(paths.len(), 4);
+        assert_eq!(std::fs::read(&input).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn missing_input_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(WriteBackend)]);
+        let handle = engine.spawn(Job {
+            input: dir.path().join("gone.txt"),
+            to: Format::Png,
+            output_dir: None,
+        });
+        let events = collect(&handle);
+        assert!(matches!(terminal(&events), Progress::Failed(_)));
+    }
+
+    struct SlowBackend {
+        running: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+    }
+
+    impl Backend for SlowBackend {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn can_convert(&self, _from: Format, _to: Format) -> bool {
+            true
+        }
+
+        fn convert(
+            &self,
+            _input: &Path,
+            _from: Format,
+            _to: Format,
+            output: &Path,
+            _ctl: &Control,
+        ) -> Result<(), Error> {
+            let n = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut seen = self.max.load(Ordering::SeqCst);
+            while n > seen {
+                match self
+                    .max
+                    .compare_exchange(seen, n, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(_) => break,
+                    Err(s) => seen = s,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            std::fs::write(output, b"x").map_err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn concurrency_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("note.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let capacity = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let backend = Arc::new(SlowBackend {
+            running: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+        });
+        let engine = Engine::with_backends(vec![backend.clone()]);
+        let handles: Vec<_> = (0..capacity + 2)
+            .map(|_| {
+                engine.spawn(Job {
+                    input: input.clone(),
+                    to: Format::Png,
+                    output_dir: None,
+                })
+            })
+            .collect();
+        for handle in &handles {
+            collect(handle);
+        }
+        assert!(backend.max.load(Ordering::SeqCst) <= capacity);
+    }
+}

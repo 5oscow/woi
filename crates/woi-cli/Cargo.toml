@@ -1,0 +1,12 @@
+[package]
+name = "woi-cli"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "woi-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+woi-core = { path = "../woi-core" }
