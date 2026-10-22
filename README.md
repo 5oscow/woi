@@ -18,12 +18,26 @@ compiles Metal shaders at runtime instead of at build time).
 
 ```sh
 source env.sh
-cargo run -p woi-app
+scripts/bundle.sh          # builds dist/woi.app (release)
+open dist/woi.app          # launches the resident app (no Dock icon)
 ```
 
-The `woi` binary opens a spike window: a transparent, borderless,
-non-activating popup centered on the cursor that is a file drop target. It
-quits after 60s or on Escape / Cmd-Q.
+During development, `cargo run -p woi-app` runs the same resident app: a
+menu-bar status item ("woi") plus a pre-warmed radial wheel that appears when
+you drag a file and tap a modifier. To quit: status item -> **Quit woi**, or
+`pkill -x woi`.
+
+Dev/debug flags on the `woi` binary:
+
+```sh
+woi --demo-wheel convert /tmp/photo.png   # show the wheel at the cursor
+woi --demo-wheel actions /tmp/photo.png   # actions wheel (copy/move/terminal/airdrop)
+woi --demo-hud success                    # HUD pill demo (progress|success|error|multi)
+woi --self-check                          # monitor/panel/screen sanity check
+woi --debug-drag                          # print DragEvents live
+woi --debug-panel --debug-panel-autoshow  # panel show/hide test
+woi --snapshot .snapshots                 # requires --features snapshot
+```
 
 ## Layout
 

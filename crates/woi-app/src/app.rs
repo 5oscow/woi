@@ -427,6 +427,8 @@ pub fn run_resident() {
                 return;
             }
         };
+        let _status_item =
+            woi_mac::StatusItem::install(objc2::MainThreadMarker::new().expect("main thread"));
         let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller,
@@ -456,6 +458,7 @@ pub fn run_resident() {
         })
         .detach();
         let shell_for_dispatch = Rc::clone(&shell);
+        log::info!("woi ready (v{})", env!("CARGO_PKG_VERSION"));
         cx.spawn({
             async move |cx: &mut AsyncApp| {
                 loop {
@@ -618,6 +621,8 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
             cx.quit();
             return;
         };
+        let _status_item =
+            woi_mac::StatusItem::install(objc2::MainThreadMarker::new().expect("main thread"));
         let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller: Rc::clone(&controller),

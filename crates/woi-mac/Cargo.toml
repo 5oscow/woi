@@ -13,7 +13,7 @@ block2 = "0.6.2"
 log = "0.4.29"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "block2", "NSEvent", "objc2-core-foundation", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSSharingService", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSScreen", "NSResponder", "NSView", "NSWindow", "NSColor",
+    "block2", "NSEvent", "objc2-core-foundation", "NSApplication", "NSOpenPanel", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage", "NSButton", "NSControl", "NSSavePanel", "NSPanel", "NSSharingService", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSScreen", "NSResponder", "NSView", "NSWindow", "NSColor",
 ] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
     "CGEvent", "CGEventSource", "CGEventTypes",

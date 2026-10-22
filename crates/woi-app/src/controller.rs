@@ -84,6 +84,11 @@ pub enum HudState {
         subtitle: String,
         reveal: Vec<PathBuf>,
     },
+    Warning {
+        title: String,
+        subtitle: String,
+        reveal: Vec<PathBuf>,
+    },
     Error {
         title: String,
         message: String,
@@ -417,10 +422,14 @@ impl Controller {
                 }
             }
             Input::HudClicked => match self.hud.take() {
-                Some(HudState::Success { reveal, .. }) if !reveal.is_empty() => {
+                Some(HudState::Success { reveal, .. }) | Some(HudState::Warning { reveal, .. })
+                    if !reveal.is_empty() =>
+                {
                     vec![Effect::RevealInFinder(reveal), Effect::HideHud]
                 }
-                Some(HudState::Success { .. }) | Some(HudState::Error { .. }) => {
+                Some(HudState::Success { .. })
+                | Some(HudState::Warning { .. })
+                | Some(HudState::Error { .. }) => {
                     vec![Effect::HideHud]
                 }
                 other => {
@@ -512,7 +521,7 @@ impl Controller {
             )
         } else {
             (
-                HudState::Success {
+                HudState::Warning {
                     title: format!("Converted {} of {}", ok, set.total),
                     subtitle: set
                         .failures
@@ -590,7 +599,7 @@ impl Controller {
                     )
                 } else {
                     (
-                        HudState::Success {
+                        HudState::Warning {
                             title: format!("{verb_past} {} of {} files", ok, ok + failed.len()),
                             subtitle: failed[0].1.chars().take(80).collect(),
                             reveal: vec![destination],

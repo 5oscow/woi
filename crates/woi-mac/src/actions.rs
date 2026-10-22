@@ -141,6 +141,54 @@ pub fn choose_folder(
     let _ = NSModalResponseCancel;
 }
 
+/// Menu-bar status item; hold the returned value for the process lifetime.
+pub struct StatusItem {
+    _item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
+}
+
+impl StatusItem {
+    /// Installs a "woi" status item with a quit menu.
+    pub fn install(mtm: MainThreadMarker) -> StatusItem {
+        use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength};
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            let symbol = NSString::from_str("circle.hexagongrid.fill");
+            let fallback = NSString::from_str("square.on.square");
+            let description = NSString::from_str("woi");
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &symbol,
+                Some(&description),
+            )
+            .or_else(|| {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &fallback,
+                    Some(&description),
+                )
+            });
+            if let Some(image) = image {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+            } else {
+                button.setTitle(&NSString::from_str("woi"));
+            }
+        }
+        let menu = NSMenu::new(mtm);
+        let version = NSString::from_str(concat!("woi ", env!("CARGO_PKG_VERSION")));
+        let title_item = NSMenuItem::new(mtm);
+        title_item.setTitle(&version);
+        title_item.setEnabled(false);
+        menu.addItem(&title_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let quit = NSMenuItem::new(mtm);
+        quit.setTitle(&NSString::from_str("Quit woi"));
+        quit.setKeyEquivalent(&NSString::from_str("q"));
+        unsafe { quit.setAction(Some(objc2::sel!(terminate:))) };
+        menu.addItem(&quit);
+        item.setMenu(Some(&menu));
+        StatusItem { _item: item }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

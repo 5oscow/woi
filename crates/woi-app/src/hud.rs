@@ -100,6 +100,53 @@ fn ring_path(
     builder.build().ok()
 }
 
+#[derive(Clone, Copy)]
+enum Glyph {
+    Progress,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy)]
+enum GlyphDetail {
+    Check,
+    Bang,
+    Cross,
+}
+
+fn bang_path(center_x: f32, center_y: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
+    let top_y = center_y - size * 0.35;
+    let stem_w = size * 0.13;
+    let stem_bottom = center_y + size * 0.05;
+    let dot_r = size * 0.10;
+    let dot_cy = center_y + size * 0.22;
+    let mut outline = Vec::new();
+    push_arc(
+        &mut outline,
+        (center_x, dot_cy),
+        dot_r,
+        0.0,
+        std::f32::consts::TAU,
+    );
+    let mut stem = PathBuilder::fill();
+    stem.move_to(point(px(center_x - stem_w / 2.0), px(top_y)));
+    stem.line_to(point(px(center_x + stem_w / 2.0), px(top_y)));
+    stem.line_to(point(px(center_x + stem_w / 2.0), px(stem_bottom)));
+    stem.line_to(point(px(center_x - stem_w / 2.0), px(stem_bottom)));
+    stem.close();
+    let mut builder = stem;
+    for (index, (x, y)) in outline.iter().enumerate() {
+        if index == 0 {
+            builder.move_to(point(px(*x), px(*y)));
+        } else {
+            builder.line_to(point(px(*x), px(*y)));
+        }
+    }
+    builder.close();
+    builder.build().ok()
+}
+
 fn disc_path(center_x: f32, center_y: f32, radius: f32) -> Option<gpui::Path<gpui::Pixels>> {
     let mut outline = Vec::new();
     push_arc(
@@ -158,15 +205,22 @@ impl Render for HudView {
             window.request_animation_frame();
         }
 
-        let (title, subtitle, is_progress, fraction, is_error, is_success) = match &state {
-            HudState::Progress { label, fraction } => {
-                (label.clone(), String::new(), true, *fraction, false, false)
-            }
+        let (title, subtitle, is_progress, fraction, glyph_kind) = match &state {
+            HudState::Progress { label, fraction } => (
+                label.clone(),
+                String::new(),
+                true,
+                *fraction,
+                Glyph::Progress,
+            ),
             HudState::Success {
                 title, subtitle, ..
-            } => (title.clone(), subtitle.clone(), false, 0.0, false, true),
+            } => (title.clone(), subtitle.clone(), false, 0.0, Glyph::Success),
+            HudState::Warning {
+                title, subtitle, ..
+            } => (title.clone(), subtitle.clone(), false, 0.0, Glyph::Warning),
             HudState::Error { title, message } => {
-                (title.clone(), message.clone(), false, 0.0, true, false)
+                (title.clone(), message.clone(), false, 0.0, Glyph::Error)
             }
         };
 
@@ -182,19 +236,27 @@ impl Render for HudView {
                     if let Some(arc) = ring_path(cx, cy, 10.0, fraction.max(0.04)) {
                         window.paint_path(arc, color(theme::ACCENT_CONVERT, 1.0));
                     }
-                } else if is_success {
+                } else {
+                    let (disc_color, detail) = match glyph_kind {
+                        Glyph::Success => (0x34D399, GlyphDetail::Check),
+                        Glyph::Warning => (0xFBBF24, GlyphDetail::Bang),
+                        Glyph::Error => (0xF87171, GlyphDetail::Cross),
+                        Glyph::Progress => unreachable!(),
+                    };
                     if let Some(disc) = disc_path(cx, cy, 11.0) {
-                        window.paint_path(disc, color(0x34D399, 1.0));
+                        window.paint_path(disc, color(disc_color, 1.0));
                     }
-                    if let Some(check) = check_path(cx, cy, 22.0) {
-                        window.paint_path(check, color(0x0C0C11, 1.0));
-                    }
-                } else if is_error {
-                    if let Some(disc) = disc_path(cx, cy, 11.0) {
-                        window.paint_path(disc, color(0xF87171, 1.0));
-                    }
-                    if let Some(cross) = cross_path(cx, cy, 22.0) {
-                        window.paint_path(cross, color(0xffffff, 1.0));
+                    let detail_color = match detail {
+                        GlyphDetail::Check | GlyphDetail::Bang => color(0x0C0C11, 1.0),
+                        GlyphDetail::Cross => color(0xffffff, 1.0),
+                    };
+                    let path = match detail {
+                        GlyphDetail::Check => check_path(cx, cy, 22.0),
+                        GlyphDetail::Bang => bang_path(cx, cy, 22.0),
+                        GlyphDetail::Cross => cross_path(cx, cy, 22.0),
+                    };
+                    if let Some(path) = path {
+                        window.paint_path(path, detail_color);
                     }
                 }
             },
