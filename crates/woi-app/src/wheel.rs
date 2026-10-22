@@ -169,6 +169,7 @@ impl WheelView {
         }
     }
 
+    #[allow(dead_code)]
     pub fn dispatch_input(
         &mut self,
         input: crate::controller::Input,
@@ -285,10 +286,7 @@ impl WheelView {
             match effect {
                 crate::controller::Effect::UpdateWheel => cx.notify(),
                 crate::controller::Effect::HideWheel => self.begin_close(),
-                crate::controller::Effect::RunConvert { .. }
-                | crate::controller::Effect::RunAction { .. }
-                | crate::controller::Effect::ShowWheel { .. }
-                | crate::controller::Effect::StartGraceTimer(_) => {}
+                _ => {}
             }
         }
     }

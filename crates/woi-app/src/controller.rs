@@ -1,6 +1,6 @@
 //! Pure functional wheel controller: Inputs in, Effects out. No gpui/AppKit types.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,9 +41,54 @@ pub enum Input {
         job: JobId,
         result: Result<PathBuf, String>,
     },
+    JobProgress {
+        job: JobId,
+        fraction: f32,
+    },
+    ActionFinished(ActionOutcome),
+    HudTimeout {
+        generation: u64,
+    },
+    HudClicked,
 }
 
 pub type JobId = u64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransferVerb {
+    Copied,
+    Moved,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionOutcome {
+    CopiedPaths(usize),
+    Transferred {
+        verb: TransferVerb,
+        ok: usize,
+        failed: Vec<(PathBuf, String)>,
+        destination: PathBuf,
+    },
+    Failed(String),
+    Silent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HudState {
+    Progress {
+        label: String,
+        fraction: f32,
+    },
+    Success {
+        title: String,
+        subtitle: String,
+        reveal: Vec<PathBuf>,
+    },
+    Error {
+        title: String,
+        message: String,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -57,11 +102,22 @@ pub enum Effect {
     RunConvert {
         files: Vec<PathBuf>,
         to: Format,
+        first_job: JobId,
     },
     RunAction {
         action: FileAction,
         files: Vec<PathBuf>,
     },
+    ShowHud {
+        cursor: ScreenPoint,
+    },
+    UpdateHud,
+    HideHud,
+    StartHudTimer {
+        generation: u64,
+        duration: Duration,
+    },
+    RevealInFinder(Vec<PathBuf>),
 }
 
 type OutputsFor = Arc<dyn Fn(Format) -> Vec<Format> + Send + Sync>;
@@ -76,10 +132,26 @@ struct Open {
     shown: bool,
 }
 
+struct JobSet {
+    first_job: JobId,
+    total: usize,
+    finished: usize,
+    cancelled: usize,
+    fractions: Vec<f32>,
+    outputs: Vec<PathBuf>,
+    failures: Vec<String>,
+    to: Format,
+    names: Vec<String>,
+}
+
 pub struct Controller {
     outputs_for: OutputsFor,
     open: Option<Open>,
     pending_job: JobId,
+    hud: Option<HudState>,
+    hud_generation: u64,
+    job_set: Option<JobSet>,
+    last_cursor: ScreenPoint,
 }
 
 impl Controller {
@@ -88,6 +160,10 @@ impl Controller {
             outputs_for,
             open: None,
             pending_job: 0,
+            hud: None,
+            hud_generation: 0,
+            job_set: None,
+            last_cursor: ScreenPoint::default(),
         }
     }
 
@@ -107,6 +183,10 @@ impl Controller {
     #[allow(dead_code)]
     pub fn is_grace(&self) -> bool {
         self.open.as_ref().is_some_and(|open| open.grace_started)
+    }
+
+    pub fn hud(&self) -> Option<&HudState> {
+        self.hud.as_ref()
     }
 
     /// Next job id for correlating `RunConvert` spawn -> `JobFinished`.
@@ -169,6 +249,12 @@ impl Controller {
     pub fn update(&mut self, input: Input) -> Vec<Effect> {
         match input {
             Input::DragStarted { files, .. } => {
+                let mut effects = Vec::new();
+                if self.hud.is_some() {
+                    self.hud = None;
+                    self.hud_generation += 1;
+                    effects.push(Effect::HideHud);
+                }
                 // fresh state; wheel opens only when a modifier arrives
                 self.open = None;
                 self.open = Some(Open {
@@ -179,7 +265,7 @@ impl Controller {
                     grace_started: false,
                     shown: false,
                 });
-                Vec::new()
+                effects
             }
             Input::ModifierPressed { modifier, cursor } => {
                 let Some(open) = self.open.as_mut() else {
@@ -249,13 +335,44 @@ impl Controller {
                     crate::wheel::Hit::Hub => None,
                 };
                 match slice.map(|slice| &slice.id) {
-                    Some(SliceId::Convert(format)) => vec![
-                        Effect::HideWheel,
-                        Effect::RunConvert {
-                            files: paths,
+                    Some(SliceId::Convert(format)) => {
+                        let first_job = self.pending_job + 1;
+                        self.pending_job += paths.len() as u64;
+                        self.hud_generation += 1;
+                        self.job_set = Some(JobSet {
+                            first_job,
+                            total: paths.len(),
+                            finished: 0,
+                            cancelled: 0,
+                            fractions: vec![0.0; paths.len()],
+                            outputs: Vec::new(),
+                            failures: Vec::new(),
                             to: *format,
-                        },
-                    ],
+                            names: paths
+                                .iter()
+                                .map(|path| {
+                                    path.file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "file".to_string())
+                                })
+                                .collect(),
+                        });
+                        self.hud = Some(HudState::Progress {
+                            label: progress_label(&paths, *format),
+                            fraction: 0.0,
+                        });
+                        vec![
+                            Effect::HideWheel,
+                            Effect::ShowHud {
+                                cursor: self.last_cursor,
+                            },
+                            Effect::RunConvert {
+                                files: paths,
+                                to: *format,
+                                first_job,
+                            },
+                        ]
+                    }
                     Some(SliceId::Action(action)) => vec![
                         Effect::HideWheel,
                         Effect::RunAction {
@@ -274,9 +391,259 @@ impl Controller {
                     Vec::new()
                 }
             }
-            Input::JobFinished { .. } => Vec::new(),
+            Input::JobFinished { job, result } => self.finish_job(job, result),
+            Input::JobProgress { job, fraction } => {
+                let Some(set) = self.job_set.as_mut() else {
+                    return Vec::new();
+                };
+                let index = job.saturating_sub(set.first_job) as usize;
+                if index >= set.fractions.len() {
+                    return Vec::new();
+                }
+                set.fractions[index] = fraction.clamp(0.0, 1.0);
+                self.hud = Some(HudState::Progress {
+                    label: progress_label_for(set),
+                    fraction: set_fraction(set),
+                });
+                vec![Effect::UpdateHud]
+            }
+            Input::ActionFinished(outcome) => self.action_finished(outcome),
+            Input::HudTimeout { generation } => {
+                if self.hud.is_some() && generation == self.hud_generation {
+                    self.hud = None;
+                    vec![Effect::HideHud]
+                } else {
+                    Vec::new()
+                }
+            }
+            Input::HudClicked => match self.hud.take() {
+                Some(HudState::Success { reveal, .. }) if !reveal.is_empty() => {
+                    vec![Effect::RevealInFinder(reveal), Effect::HideHud]
+                }
+                Some(HudState::Success { .. }) | Some(HudState::Error { .. }) => {
+                    vec![Effect::HideHud]
+                }
+                other => {
+                    self.hud = other;
+                    Vec::new()
+                }
+            },
         }
     }
+
+    fn finish_job(&mut self, job: JobId, result: Result<PathBuf, String>) -> Vec<Effect> {
+        let Some(set) = self.job_set.as_mut() else {
+            return Vec::new();
+        };
+        let index = job.saturating_sub(set.first_job) as usize;
+        if index >= set.fractions.len() {
+            return Vec::new();
+        }
+        match result {
+            Ok(path) => {
+                set.outputs.push(path);
+                set.fractions[index] = 1.0;
+            }
+            Err(reason) if reason == "cancelled" => set.cancelled += 1,
+            Err(reason) => {
+                set.failures.push(reason);
+                set.fractions[index] = 1.0;
+            }
+        }
+        set.finished += 1;
+        if set.finished < set.total {
+            self.hud = Some(HudState::Progress {
+                label: progress_label_for(set),
+                fraction: set_fraction(set),
+            });
+            return vec![Effect::UpdateHud];
+        }
+        let set = self.job_set.take().unwrap_or_else(|| JobSet {
+            first_job: 0,
+            total: 0,
+            finished: 0,
+            cancelled: 0,
+            fractions: Vec::new(),
+            outputs: Vec::new(),
+            failures: Vec::new(),
+            to: Format::Png,
+            names: Vec::new(),
+        });
+        if set.cancelled == set.total {
+            self.hud = None;
+            return vec![Effect::HideHud];
+        }
+        let ok = set.outputs.len();
+        let (state, duration) = if ok == set.total {
+            let (title, subtitle) = if set.total == 1 {
+                (
+                    format!("Saved {}", file_name(&set.outputs[0])),
+                    "Click to show in Finder".to_string(),
+                )
+            } else {
+                (
+                    format!("Converted {} files", set.total),
+                    "Click to show in Finder".to_string(),
+                )
+            };
+            (
+                HudState::Success {
+                    title,
+                    subtitle,
+                    reveal: set.outputs.clone(),
+                },
+                Duration::from_millis(2400),
+            )
+        } else if ok == 0 {
+            let title = if set.total == 1 {
+                format!("Couldn't convert {}", set.names[0])
+            } else {
+                format!("Couldn't convert {} files", set.total)
+            };
+            (
+                HudState::Error {
+                    title,
+                    message: set.failures.first().cloned().unwrap_or_default(),
+                },
+                Duration::from_millis(5000),
+            )
+        } else {
+            (
+                HudState::Success {
+                    title: format!("Converted {} of {}", ok, set.total),
+                    subtitle: set
+                        .failures
+                        .first()
+                        .cloned()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(80)
+                        .collect(),
+                    reveal: set.outputs.clone(),
+                },
+                Duration::from_millis(5000),
+            )
+        };
+        self.hud = Some(state);
+        self.hud_generation += 1;
+        vec![
+            Effect::UpdateHud,
+            Effect::StartHudTimer {
+                generation: self.hud_generation,
+                duration,
+            },
+        ]
+    }
+
+    fn action_finished(&mut self, outcome: ActionOutcome) -> Vec<Effect> {
+        let (state, duration) = match outcome {
+            ActionOutcome::CopiedPaths(count) => (
+                HudState::Success {
+                    title: if count == 1 {
+                        "Copied path".to_string()
+                    } else {
+                        format!("Copied {count} paths")
+                    },
+                    subtitle: String::new(),
+                    reveal: Vec::new(),
+                },
+                Duration::from_millis(1200),
+            ),
+            ActionOutcome::Transferred {
+                verb,
+                ok,
+                failed,
+                destination,
+            } => {
+                let verb_past = if verb == TransferVerb::Copied {
+                    "Copied"
+                } else {
+                    "Moved"
+                };
+                let folder = destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| destination.to_string_lossy().into_owned());
+                if failed.is_empty() {
+                    (
+                        HudState::Success {
+                            title: format!(
+                                "{verb_past} {} {} to {folder}",
+                                ok,
+                                if ok == 1 { "file" } else { "files" }
+                            ),
+                            subtitle: "Click to show in Finder".to_string(),
+                            reveal: vec![destination],
+                        },
+                        Duration::from_millis(2400),
+                    )
+                } else if ok == 0 {
+                    (
+                        HudState::Error {
+                            title: format!("Couldn't {verb_past} files"),
+                            message: failed[0].1.clone(),
+                        },
+                        Duration::from_millis(5000),
+                    )
+                } else {
+                    (
+                        HudState::Success {
+                            title: format!("{verb_past} {} of {} files", ok, ok + failed.len()),
+                            subtitle: failed[0].1.chars().take(80).collect(),
+                            reveal: vec![destination],
+                        },
+                        Duration::from_millis(5000),
+                    )
+                }
+            }
+            ActionOutcome::Failed(reason) => (
+                HudState::Error {
+                    title: "Action failed".to_string(),
+                    message: reason,
+                },
+                Duration::from_millis(5000),
+            ),
+            ActionOutcome::Silent => return Vec::new(),
+        };
+        self.hud = Some(state);
+        self.hud_generation += 1;
+        vec![
+            Effect::UpdateHud,
+            Effect::StartHudTimer {
+                generation: self.hud_generation,
+                duration,
+            },
+        ]
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string())
+}
+
+fn progress_label(files: &[PathBuf], to: Format) -> String {
+    if files.len() == 1 {
+        format!("Converting {} to {}", file_name(&files[0]), to.label())
+    } else {
+        format!("Converting {} files to {}", files.len(), to.label())
+    }
+}
+
+fn progress_label_for(set: &JobSet) -> String {
+    if set.total == 1 {
+        format!("Converting {} to {}", set.names[0], set.to.label())
+    } else {
+        format!("Converting {} files to {}", set.total, set.to.label())
+    }
+}
+
+fn set_fraction(set: &JobSet) -> f32 {
+    if set.total == 0 {
+        return 0.0;
+    }
+    (set.finished as f32 + set.fractions.iter().sum::<f32>()) / (2.0 * set.total as f32)
 }
 
 fn subject(files: &[PathBuf]) -> gpui::SharedString {
@@ -445,8 +812,12 @@ mod tests {
             paths: dropped.clone(),
             offset: (0.0, -101.0), // top slice (index 0 = PNG)
         });
-        match &effects[1] {
-            Effect::RunConvert { files, to } => {
+        match effects
+            .iter()
+            .find(|e| matches!(e, Effect::RunConvert { .. }))
+            .expect("RunConvert")
+        {
+            Effect::RunConvert { files, to, .. } => {
                 assert_eq!(*to, Format::Png);
                 assert_eq!(files, &dropped);
             }
@@ -536,5 +907,180 @@ mod tests {
                 .update(Input::PointerMoved { offset: (5.0, 0.0) })
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+
+    fn controller() -> Controller {
+        Controller::new(Arc::new(|format| match format {
+            Format::Jpeg => vec![Format::Png, Format::Webp],
+            _ => Vec::new(),
+        }))
+    }
+
+    fn touch(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("woi-hud-{}", name));
+        std::fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    fn open_and_drop(controller: &mut Controller, files: Vec<PathBuf>) -> Vec<Effect> {
+        controller.update(Input::DragStarted {
+            files: files.clone(),
+            cursor: ScreenPoint::default(),
+        });
+        controller.update(Input::ModifierPressed {
+            modifier: Modifier::Shift,
+            cursor: ScreenPoint { x: 10.0, y: 20.0 },
+        });
+        controller.update(Input::Dropped {
+            paths: files,
+            offset: (0.0, -101.0),
+        })
+    }
+
+    #[test]
+    fn drop_creates_job_set_and_hud() {
+        let mut controller = controller();
+        let file = touch("a.jpg");
+        let effects = open_and_drop(&mut controller, vec![file]);
+        assert!(effects.iter().any(|e| matches!(e, Effect::ShowHud { .. })));
+        match effects.last().unwrap() {
+            Effect::RunConvert { first_job, .. } => assert_eq!(*first_job, 1),
+            other => panic!("expected RunConvert, got {other:?}"),
+        }
+        assert!(matches!(controller.hud(), Some(HudState::Progress { .. })));
+        if let Some(HudState::Progress { label, .. }) = controller.hud() {
+            assert!(label.contains("a.jpg") && label.contains("PNG"));
+        }
+    }
+
+    #[test]
+    fn progress_aggregates() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg"), touch("b.jpg")]);
+        let effects = controller.update(Input::JobProgress {
+            job: 1,
+            fraction: 0.5,
+        });
+        assert_eq!(effects, vec![Effect::UpdateHud]);
+        if let Some(HudState::Progress { fraction, .. }) = controller.hud() {
+            assert!(*fraction > 0.0 && *fraction < 1.0);
+        }
+    }
+
+    #[test]
+    fn single_success() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        let out = touch("a.png");
+        let effects = controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(out.clone()),
+        });
+        assert!(matches!(controller.hud(), Some(HudState::Success { .. })));
+        if let Some(HudState::Success { title, reveal, .. }) = controller.hud() {
+            assert!(title.starts_with("Saved "));
+            assert_eq!(reveal, &vec![out]);
+        }
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartHudTimer { duration, .. } if *duration == Duration::from_millis(2400))));
+    }
+
+    #[test]
+    fn all_failed_is_error() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Err("decode failed".to_string()),
+        });
+        assert!(matches!(controller.hud(), Some(HudState::Error { .. })));
+    }
+
+    #[test]
+    fn all_cancelled_hides() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        let effects = controller.update(Input::JobFinished {
+            job: 1,
+            result: Err("cancelled".to_string()),
+        });
+        assert_eq!(effects, vec![Effect::HideHud]);
+        assert!(controller.hud().is_none());
+    }
+
+    #[test]
+    fn stale_timeout_ignored() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(touch("a.png")),
+        });
+        assert!(
+            controller
+                .update(Input::HudTimeout { generation: 0 })
+                .is_empty()
+        );
+        assert!(controller.hud().is_some());
+    }
+
+    #[test]
+    fn hud_clicked_reveals() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        let out = touch("a.png");
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(out.clone()),
+        });
+        let effects = controller.update(Input::HudClicked);
+        assert!(matches!(&effects[0], Effect::RevealInFinder(p) if p == &vec![out]));
+        assert_eq!(effects[1], Effect::HideHud);
+    }
+
+    #[test]
+    fn drag_started_hides_hud() {
+        let mut controller = controller();
+        open_and_drop(&mut controller, vec![touch("a.jpg")]);
+        let effects = controller.update(Input::DragStarted {
+            files: vec![touch("b.jpg")],
+            cursor: ScreenPoint::default(),
+        });
+        assert!(effects.contains(&Effect::HideHud));
+        assert!(controller.hud().is_none());
+    }
+
+    #[test]
+    fn copied_paths_hud() {
+        let mut controller = controller();
+        let effects = controller.update(Input::ActionFinished(ActionOutcome::CopiedPaths(3)));
+        assert!(matches!(
+            controller.hud(),
+            Some(HudState::Success { title, .. }) if title == "Copied 3 paths"
+        ));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartHudTimer { duration, .. } if *duration == Duration::from_millis(1200))));
+    }
+
+    #[test]
+    fn transferred_hud() {
+        let mut controller = controller();
+        controller.update(Input::ActionFinished(ActionOutcome::Transferred {
+            verb: TransferVerb::Moved,
+            ok: 3,
+            failed: Vec::new(),
+            destination: PathBuf::from("/Users/x/Documents"),
+        }));
+        assert!(matches!(
+            controller.hud(),
+            Some(HudState::Success { title, .. }) if title == "Moved 3 files to Documents"
+        ));
     }
 }

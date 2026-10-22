@@ -17,7 +17,8 @@ use woi_mac::{
     copy_paths_to_clipboard, open_terminal, terminal_directory,
 };
 
-use crate::controller::{Controller, Effect, Input, WheelKind};
+use crate::controller::{ActionOutcome, Controller, Effect, Input, TransferVerb, WheelKind};
+use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudView};
 use crate::theme::{self};
 use crate::wheel::FileAction;
 use crate::wheel::WheelView;
@@ -76,18 +77,78 @@ fn open_wheel_window(
     Ok((handle, panel))
 }
 
-fn execute_effects(
-    effects: Vec<Effect>,
-    handle: &gpui::WindowHandle<WheelView>,
-    panel: &Rc<Panel>,
-    engine: &std::sync::Arc<Engine>,
-    cx: &mut AsyncApp,
-) {
+struct Shell {
+    controller: Rc<RefCell<Controller>>,
+    wheel: gpui::WindowHandle<WheelView>,
+    hud: gpui::WindowHandle<HudView>,
+    wheel_panel: Rc<Panel>,
+    hud_panel: Rc<Panel>,
+    engine: std::sync::Arc<Engine>,
+    app_tx: async_channel::Sender<AppMessage>,
+}
+
+enum AppMessage {
+    Ctrl(Input),
+    Transfer {
+        copy: bool,
+        files: Vec<PathBuf>,
+        destination: PathBuf,
+    },
+}
+
+fn open_hud_window(
+    cx: &mut App,
+    controller: Rc<RefCell<Controller>>,
+) -> Result<(gpui::WindowHandle<HudView>, Panel), String> {
+    let bounds = Bounds::centered_at(
+        Point::new(px(200.), px(200.)),
+        size(px(HUD_WIDTH), px(HUD_HEIGHT)),
+    );
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::Transparent,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|_cx| HudView::new(controller)),
+        )
+        .map_err(|error| format!("open_window: {error}"))?;
+    let panel = handle
+        .update(cx, |_view, window, _cx| {
+            window.window_handle().ok().and_then(|handle| {
+                if let RawWindowHandle::AppKit(raw) = handle.as_raw() {
+                    unsafe { Panel::from_ns_view(raw.ns_view) }
+                } else {
+                    None
+                }
+            })
+        })
+        .ok()
+        .flatten()
+        .ok_or_else(|| "could not get NSView for HUD panel".to_string())?;
+    panel.configure_overlay();
+    panel.park();
+    Ok((handle, panel))
+}
+
+fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
+    let effects = shell.controller.borrow_mut().update(input);
+    execute_effects(shell, effects, cx);
+}
+
+fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
     for effect in effects {
         match effect {
             Effect::ShowWheel { cursor, .. } => {
-                let _ = panel.show_centered_at(cursor);
-                if let Err(error) = handle.update(cx, |view, _window, cx| {
+                let _ = shell.wheel_panel.show_centered_at(cursor);
+                if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
                     view.reopen();
                     cx.notify();
                 }) {
@@ -95,18 +156,18 @@ fn execute_effects(
                 }
             }
             Effect::UpdateWheel => {
-                if let Err(error) = handle.update(cx, |_view, _window, cx| cx.notify()) {
+                if let Err(error) = shell.wheel.update(cx, |_view, _window, cx| cx.notify()) {
                     log::debug!("wheel notify failed: {error}");
                 }
             }
             Effect::HideWheel => {
-                if let Err(error) = handle.update(cx, |view, _window, cx| {
+                if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
                     view.begin_close();
                     cx.notify();
                 }) {
                     log::debug!("wheel close failed: {error}");
                 }
-                let panel = Rc::clone(panel);
+                let panel = Rc::clone(&shell.wheel_panel);
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     cx.background_executor()
                         .timer(Duration::from_millis(theme::CLOSE_MS + 20))
@@ -116,44 +177,108 @@ fn execute_effects(
                 .detach();
             }
             Effect::StartGraceTimer(duration) => {
-                let handle = *handle;
+                let tx = shell.app_tx.clone();
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     cx.background_executor().timer(duration).await;
-                    if let Err(error) = handle.update(cx, |view, _window, cx| {
-                        let effects = view.dispatch_input(Input::GraceExpired, cx);
-                        for effect in &effects {
-                            if matches!(effect, Effect::HideWheel) {
-                                view.begin_close();
-                            }
-                        }
-                        cx.notify();
-                    }) {
-                        log::debug!("grace expired dispatch failed: {error}");
+                    if let Err(error) = tx.send(AppMessage::Ctrl(Input::GraceExpired)).await {
+                        log::debug!("grace send failed: {error}");
                     }
+                    cx.update(|_cx| {});
                 })
                 .detach();
             }
-            Effect::RunConvert { files, to } => {
-                for file in files {
+            Effect::ShowHud { cursor } => {
+                let centered = clamp_hud(cursor);
+                shell.hud_panel.show_moved(centered);
+                if let Err(error) = shell.hud.update(cx, |view, _window, cx| {
+                    view.reopen();
+                    cx.notify();
+                }) {
+                    log::debug!("hud view update failed: {error}");
+                }
+            }
+            Effect::UpdateHud => {
+                if let Err(error) = shell.hud.update(cx, |_view, _window, cx| cx.notify()) {
+                    log::debug!("hud notify failed: {error}");
+                }
+            }
+            Effect::HideHud => {
+                if let Err(error) = shell.hud.update(cx, |view, _window, cx| {
+                    view.begin_close();
+                    cx.notify();
+                }) {
+                    log::debug!("hud close failed: {error}");
+                }
+                let panel = Rc::clone(&shell.hud_panel);
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(140))
+                        .await;
+                    cx.update(|_cx| panel.hide_moved());
+                })
+                .detach();
+            }
+            Effect::StartHudTimer {
+                generation,
+                duration,
+            } => {
+                let tx = shell.app_tx.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor().timer(duration).await;
+                    if let Err(error) = tx
+                        .send(AppMessage::Ctrl(Input::HudTimeout { generation }))
+                        .await
+                    {
+                        log::debug!("hud timer send failed: {error}");
+                    }
+                    cx.update(|_cx| {});
+                })
+                .detach();
+            }
+            Effect::RevealInFinder(paths) => {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    woi_mac::reveal_in_finder(mtm, &paths);
+                }
+            }
+            Effect::RunConvert {
+                files,
+                to,
+                first_job,
+            } => {
+                for (index, file) in files.into_iter().enumerate() {
                     let job = woi_core::Job {
                         input: file.clone(),
                         to,
                         output_dir: None,
                     };
                     let started = Instant::now();
-                    let progress = engine.spawn(job).progress;
+                    let job_id = first_job + index as u64;
+                    let progress = shell.engine.spawn(job).progress;
+                    let tx = shell.app_tx.clone();
                     cx.spawn(async move |cx: &mut AsyncApp| {
-                        let mut outcome = None;
+                        let mut terminal = None;
                         while let Ok(update) = progress.recv().await {
-                            if let woi_core::Progress::Done(path) = &update {
-                                outcome = Some(Ok(path.clone()));
-                            } else if let woi_core::Progress::Failed(reason) = &update {
-                                outcome = Some(Err(reason.clone()));
-                            } else if matches!(update, woi_core::Progress::Cancelled) {
-                                outcome = Some(Err("cancelled".to_string()));
+                            match update {
+                                woi_core::Progress::Fraction(fraction) => {
+                                    let _ = tx
+                                        .send(AppMessage::Ctrl(Input::JobProgress {
+                                            job: job_id,
+                                            fraction,
+                                        }))
+                                        .await;
+                                }
+                                woi_core::Progress::Done(path) => {
+                                    terminal = Some(Ok(path));
+                                }
+                                woi_core::Progress::Failed(reason) => {
+                                    terminal = Some(Err(reason));
+                                }
+                                woi_core::Progress::Cancelled => {
+                                    terminal = Some(Err("cancelled".to_string()));
+                                }
                             }
                         }
-                        match outcome {
+                        match &terminal {
                             Some(Ok(path)) => log::info!(
                                 "converted {} -> {} ({}) in {} ms",
                                 file.display(),
@@ -168,77 +293,88 @@ fn execute_effects(
                             ),
                             None => log::warn!("job ended without terminal message"),
                         }
+                        let result = terminal.unwrap_or_else(|| Err("no result".to_string()));
+                        if let Err(error) = tx
+                            .send(AppMessage::Ctrl(Input::JobFinished {
+                                job: job_id,
+                                result,
+                            }))
+                            .await
+                        {
+                            log::debug!("job finished send failed: {error}");
+                        }
                         cx.update(|_cx| {});
                     })
                     .detach();
                 }
             }
             Effect::RunAction { action, files } => {
-                run_action(action, files, cx);
+                run_action(action, files, shell, cx);
             }
         }
     }
 }
 
-#[allow(dead_code)] // fields are consumed by the HUD task that lands next
-#[derive(Debug)]
-pub enum ActionOutcome {
-    CopiedPaths(usize),
-    Done {
-        verb: &'static str,
-        ok: usize,
-        failed: Vec<(PathBuf, String)>,
-        destination: PathBuf,
-    },
-    Failed(String),
-    Dismissed,
+fn clamp_hud(cursor: ScreenPoint) -> ScreenPoint {
+    let size = (HUD_WIDTH as f64, HUD_HEIGHT as f64);
+    let center = ScreenPoint {
+        x: cursor.x,
+        y: cursor.y - 120.0,
+    };
+    let screens = woi_mac::screen_rects();
+    let screen = screens
+        .iter()
+        .find(|screen| {
+            cursor.x >= screen.x
+                && cursor.x <= screen.x + screen.width
+                && cursor.y >= screen.y
+                && cursor.y <= screen.y + screen.height
+        })
+        .or(screens.first());
+    match screen {
+        Some(screen) => woi_mac::clamp_to_screen(center, size, *screen),
+        None => center,
+    }
 }
 
-fn run_action(action: FileAction, files: Vec<PathBuf>, _cx: &mut AsyncApp) {
+fn run_action(action: FileAction, files: Vec<PathBuf>, shell: &Rc<Shell>, cx: &mut AsyncApp) {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         log::warn!("action dropped: not on main thread");
         return;
     };
+    if files.is_empty() {
+        log::warn!("action with no files");
+        return;
+    }
     let outcome = match action {
         FileAction::CopyPath => {
             let count = copy_paths_to_clipboard(mtm, &files);
-            log::info!("copied {count} paths to clipboard");
             ActionOutcome::CopiedPaths(count)
         }
         FileAction::Terminal => {
-            let dir = terminal_directory(&files[0]);
+            let Some(first) = files.first() else {
+                log::warn!("action with no files");
+                return;
+            };
+            let dir = terminal_directory(first);
             match open_terminal(mtm, &dir) {
-                Ok(()) => ActionOutcome::Done {
-                    verb: "opened",
-                    ok: files.len(),
-                    failed: Vec::new(),
-                    destination: dir,
-                },
+                Ok(()) => ActionOutcome::Silent,
                 Err(error) => ActionOutcome::Failed(error.to_string()),
             }
         }
         FileAction::AirDrop => match airdrop(mtm, &files) {
-            Ok(()) => ActionOutcome::Done {
-                verb: "shared",
-                ok: files.len(),
-                failed: Vec::new(),
-                destination: PathBuf::new(),
-            },
+            Ok(()) => ActionOutcome::Silent,
             Err(error) => ActionOutcome::Failed(error.to_string()),
         },
         FileAction::Copy | FileAction::Move => {
-            let verb = if matches!(action, FileAction::Copy) {
-                "copy"
-            } else {
-                "move"
-            };
-            let prompt = if matches!(action, FileAction::Copy) {
-                "Copy"
-            } else {
-                "Move"
-            };
+            let copy = matches!(action, FileAction::Copy);
+            let verb = if copy { "copy" } else { "move" };
+            let prompt = if copy { "Copy" } else { "Move" };
             let message = format!("Choose where to {verb} {} item(s)", files.len());
-            let initial = files[0].parent().map(PathBuf::from);
+            let initial = files
+                .first()
+                .and_then(|path| path.parent().map(PathBuf::from));
+            let tx = shell.app_tx.clone();
             choose_folder(
                 mtm,
                 prompt,
@@ -246,24 +382,13 @@ fn run_action(action: FileAction, files: Vec<PathBuf>, _cx: &mut AsyncApp) {
                 initial.as_deref(),
                 move |chosen| match chosen {
                     Some(destination) => {
-                        let is_copy = verb == "copy";
-                        let mut ok = 0usize;
-                        let mut failed = Vec::new();
-                        for file in &files {
-                            let result = if is_copy {
-                                woi_core::copy_into(file, &destination)
-                            } else {
-                                woi_core::move_into(file, &destination)
-                            };
-                            match result {
-                                Ok(_) => ok += 1,
-                                Err(error) => {
-                                    log::warn!("{verb} failed for {}: {error}", file.display());
-                                    failed.push((file.clone(), error.to_string()));
-                                }
-                            }
+                        if let Err(error) = tx.send_blocking(AppMessage::Transfer {
+                            copy,
+                            files: files.clone(),
+                            destination,
+                        }) {
+                            log::debug!("transfer send failed: {error}");
                         }
-                        log::info!("{verb}d {ok} files to {}", destination.display());
                     }
                     None => log::info!("{verb} cancelled"),
                 },
@@ -271,7 +396,7 @@ fn run_action(action: FileAction, files: Vec<PathBuf>, _cx: &mut AsyncApp) {
             return;
         }
     };
-    log::info!("action outcome: {outcome:?}");
+    dispatch(shell, Input::ActionFinished(outcome), cx);
 }
 
 pub fn run_resident() {
@@ -283,16 +408,18 @@ pub fn run_resident() {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let (handle, panel) = match open_wheel_window(cx, Rc::clone(&controller)) {
-            Ok(pair) => pair,
-            Err(error) => {
-                log::error!("{error}");
-                cx.quit();
-                return;
-            }
+        let Ok((wheel, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+            log::error!("wheel window failed");
+            cx.quit();
+            return;
         };
-        let (tx, rx) = async_channel::unbounded::<DragEvent>();
-        let monitor = match DragMonitor::start(tx) {
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+            log::error!("hud window failed");
+            cx.quit();
+            return;
+        };
+        let (drag_tx, drag_rx) = async_channel::unbounded::<DragEvent>();
+        let monitor = match DragMonitor::start(drag_tx) {
             Ok(monitor) => monitor,
             Err(error) => {
                 log::error!("drag monitor failed: {error}");
@@ -300,28 +427,173 @@ pub fn run_resident() {
                 return;
             }
         };
-        let panel = Rc::new(panel);
+        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
+        let shell = Rc::new(Shell {
+            controller,
+            wheel,
+            hud,
+            wheel_panel: Rc::new(wheel_panel),
+            hud_panel: Rc::new(hud_panel),
+            engine,
+            app_tx,
+        });
+        let drag_tx = shell.app_tx.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let _monitor = monitor;
+            while let Ok(event) = drag_rx.recv().await {
+                let input = match event {
+                    DragEvent::Started { files, cursor } => Input::DragStarted { files, cursor },
+                    DragEvent::ModifierPressed { modifier, cursor } => {
+                        Input::ModifierPressed { modifier, cursor }
+                    }
+                    DragEvent::Ended { .. } => Input::DragEnded,
+                };
+                if let Err(error) = drag_tx.send(AppMessage::Ctrl(input)).await {
+                    log::debug!("drag forward failed: {error}");
+                }
+                cx.update(|_cx| {});
+            }
+        })
+        .detach();
+        let shell_for_dispatch = Rc::clone(&shell);
         cx.spawn({
-            let controller = Rc::clone(&controller);
-            let panel = Rc::clone(&panel);
             async move |cx: &mut AsyncApp| {
-                let _monitor = monitor;
-                while let Ok(event) = rx.recv().await {
-                    let input = match &event {
-                        DragEvent::Started { files, cursor } => Input::DragStarted {
-                            files: files.clone(),
-                            cursor: *cursor,
-                        },
-                        DragEvent::ModifierPressed { modifier, cursor } => Input::ModifierPressed {
-                            modifier: *modifier,
-                            cursor: *cursor,
-                        },
-                        DragEvent::Ended { .. } => Input::DragEnded,
+                loop {
+                    let Ok(message) = app_rx.recv().await else {
+                        break;
                     };
-                    let effects = controller.borrow_mut().update(input);
-                    execute_effects(effects, &handle, &panel, &engine, cx);
+                    match message {
+                        AppMessage::Ctrl(input) => dispatch(&shell_for_dispatch, input, cx),
+                        AppMessage::Transfer {
+                            copy,
+                            files,
+                            destination,
+                        } => {
+                            let tx = shell.app_tx.clone();
+                            cx.background_spawn(async move {
+                                let mut ok = 0usize;
+                                let mut failed = Vec::new();
+                                for file in &files {
+                                    let result = if copy {
+                                        woi_core::copy_into(file, &destination)
+                                    } else {
+                                        woi_core::move_into(file, &destination)
+                                    };
+                                    match result {
+                                        Ok(_) => ok += 1,
+                                        Err(error) => {
+                                            failed.push((file.clone(), error.to_string()));
+                                        }
+                                    }
+                                }
+                                let outcome = ActionOutcome::Transferred {
+                                    verb: if copy {
+                                        TransferVerb::Copied
+                                    } else {
+                                        TransferVerb::Moved
+                                    },
+                                    ok,
+                                    failed,
+                                    destination,
+                                };
+                                if let Err(error) = tx
+                                    .send(AppMessage::Ctrl(Input::ActionFinished(outcome)))
+                                    .await
+                                {
+                                    log::debug!("action outcome send failed: {error}");
+                                }
+                            })
+                            .detach();
+                        }
+                    }
                 }
             }
+        })
+        .detach();
+    });
+}
+
+pub fn run_demo_hud(preset: &str) {
+    let preset = preset.to_string();
+    application().run(move |cx: &mut App| {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let engine = Engine::new();
+        let outputs = {
+            let engine = engine.clone();
+            move |format: Format| engine.outputs_for(format)
+        };
+        let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+            log::error!("hud window failed");
+            cx.quit();
+            return;
+        };
+        // fabricate state through real inputs
+        match preset.as_str() {
+            "progress" => {
+                controller.borrow_mut().update(Input::DragStarted {
+                    files: vec![PathBuf::from("/tmp/photo.heic")],
+                    cursor: ScreenPoint::default(),
+                });
+                controller.borrow_mut().update(Input::ModifierPressed {
+                    modifier: woi_mac::Modifier::Shift,
+                    cursor: ScreenPoint::default(),
+                });
+                controller.borrow_mut().update(Input::Dropped {
+                    paths: vec![PathBuf::from("/tmp/photo.heic")],
+                    offset: (0.0, -101.0),
+                });
+                controller.borrow_mut().update(Input::JobProgress {
+                    job: 1,
+                    fraction: 0.42,
+                });
+            }
+            "multi" => {
+                controller.borrow_mut().update(Input::ActionFinished(
+                    crate::controller::ActionOutcome::Transferred {
+                        verb: crate::controller::TransferVerb::Moved,
+                        ok: 3,
+                        failed: Vec::new(),
+                        destination: PathBuf::from("/Users/x/Documents"),
+                    },
+                ));
+            }
+            "error" => {
+                controller.borrow_mut().update(Input::ActionFinished(
+                    crate::controller::ActionOutcome::Failed(
+                        "decode failed: truncated input".to_string(),
+                    ),
+                ));
+            }
+            _ => {
+                controller.borrow_mut().update(Input::DragStarted {
+                    files: vec![PathBuf::from("/tmp/photo.heic")],
+                    cursor: ScreenPoint::default(),
+                });
+                controller.borrow_mut().update(Input::ModifierPressed {
+                    modifier: woi_mac::Modifier::Shift,
+                    cursor: ScreenPoint::default(),
+                });
+                controller.borrow_mut().update(Input::Dropped {
+                    paths: vec![PathBuf::from("/tmp/photo.heic")],
+                    offset: (0.0, -101.0),
+                });
+                controller.borrow_mut().update(Input::JobFinished {
+                    job: 1,
+                    result: Ok(PathBuf::from("/tmp/photo.webp")),
+                });
+            }
+        }
+        let cursor = cursor_screen_point(cx);
+        let centered = clamp_hud(cursor);
+        hud_panel.show_moved(centered);
+        let _ = hud.update(cx, |view, _window, cx| {
+            view.reopen();
+            cx.notify();
+        });
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            cx.update(|cx| cx.quit());
         })
         .detach();
     });
@@ -336,14 +608,38 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let (handle, panel) = match open_wheel_window(cx, Rc::clone(&controller)) {
-            Ok(pair) => pair,
-            Err(error) => {
-                log::error!("{error}");
-                cx.quit();
-                return;
-            }
+        let Ok((handle, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+            log::error!("wheel window failed");
+            cx.quit();
+            return;
         };
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+            log::error!("hud window failed");
+            cx.quit();
+            return;
+        };
+        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
+        let shell = Rc::new(Shell {
+            controller: Rc::clone(&controller),
+            wheel: handle,
+            hud,
+            wheel_panel: Rc::new(wheel_panel),
+            hud_panel: Rc::new(hud_panel),
+            engine: engine.clone(),
+            app_tx,
+        });
+        let shell_for_loop = Rc::clone(&shell);
+        cx.spawn({
+            async move |cx: &mut AsyncApp| {
+                while let Ok(message) = app_rx.recv().await {
+                    match message {
+                        AppMessage::Ctrl(input) => dispatch(&shell_for_loop, input, cx),
+                        AppMessage::Transfer { .. } => {}
+                    }
+                }
+            }
+        })
+        .detach();
         let cursor = cursor_screen_point(cx);
         {
             let mut controller_mut = controller.borrow_mut();
@@ -360,10 +656,10 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
         let effects = controller
             .borrow_mut()
             .update(Input::ModifierPressed { modifier, cursor });
-        let panel = Rc::new(panel);
-        let engine_for_effects = engine.clone();
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            execute_effects(effects, &handle, &panel, &engine_for_effects, cx);
+        cx.spawn({
+            async move |cx: &mut AsyncApp| {
+                execute_effects(&shell, effects, cx);
+            }
         })
         .detach();
         // demo hub-click quits

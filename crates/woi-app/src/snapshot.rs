@@ -14,6 +14,7 @@ use woi_core::Format;
 use woi_mac::{Modifier, ScreenPoint};
 
 use crate::controller::{Controller, Input, WheelKind};
+use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudView};
 use crate::theme;
 use crate::wheel::WheelView;
 
@@ -230,6 +231,116 @@ pub fn run(out_dir: &Path) {
         tile.max(captured[0].width()) * columns,
         tile.max(captured[0].height()) * rows,
     );
+    // ---- HUD states ----
+    let jpg_drop = vec![fixtures.join("a.jpg")];
+    let hud_cases: Vec<(&str, Box<dyn Fn(&Rc<RefCell<Controller>>)>)> = vec![
+        (
+            "hud-progress",
+            Box::new(move |controller: &Rc<RefCell<Controller>>| {
+                controller.borrow_mut().update(Input::DragStarted {
+                    files: jpg_drop.clone(),
+                    cursor,
+                });
+                controller.borrow_mut().update(Input::ModifierPressed {
+                    modifier: Modifier::Shift,
+                    cursor,
+                });
+                controller.borrow_mut().update(Input::Dropped {
+                    paths: vec![PathBuf::from("/tmp/photo.heic")],
+                    offset: (0.0, -101.0),
+                });
+                controller.borrow_mut().update(Input::JobProgress {
+                    job: 1,
+                    fraction: 0.42,
+                });
+            }),
+        ),
+        (
+            "hud-success",
+            Box::new(|controller: &Rc<RefCell<Controller>>| {
+                controller.borrow_mut().update(Input::DragStarted {
+                    files: vec![PathBuf::from("/tmp/photo.heic")],
+                    cursor,
+                });
+                controller.borrow_mut().update(Input::ModifierPressed {
+                    modifier: Modifier::Shift,
+                    cursor,
+                });
+                controller.borrow_mut().update(Input::Dropped {
+                    paths: vec![PathBuf::from("/tmp/photo.heic")],
+                    offset: (0.0, -101.0),
+                });
+                controller.borrow_mut().update(Input::JobFinished {
+                    job: 1,
+                    result: Ok(PathBuf::from("/tmp/photo.webp")),
+                });
+            }),
+        ),
+        (
+            "hud-multi-success",
+            Box::new(|controller: &Rc<RefCell<Controller>>| {
+                controller.borrow_mut().update(Input::ActionFinished(
+                    crate::controller::ActionOutcome::Transferred {
+                        verb: crate::controller::TransferVerb::Copied,
+                        ok: 3,
+                        failed: Vec::new(),
+                        destination: PathBuf::from("/Users/x/Documents"),
+                    },
+                ));
+            }),
+        ),
+        (
+            "hud-partial",
+            Box::new(|controller: &Rc<RefCell<Controller>>| {
+                controller.borrow_mut().update(Input::ActionFinished(
+                    crate::controller::ActionOutcome::Transferred {
+                        verb: crate::controller::TransferVerb::Moved,
+                        ok: 2,
+                        failed: vec![(
+                            PathBuf::from("/tmp/b.png"),
+                            "permission denied".to_string(),
+                        )],
+                        destination: PathBuf::from("/Users/x/Documents"),
+                    },
+                ));
+            }),
+        ),
+        (
+            "hud-error",
+            Box::new(|controller: &Rc<RefCell<Controller>>| {
+                controller.borrow_mut().update(Input::ActionFinished(
+                    crate::controller::ActionOutcome::Failed(
+                        "decode failed: truncated input".to_string(),
+                    ),
+                ));
+            }),
+        ),
+    ];
+    let mut hud_images = Vec::new();
+    for (name, drive) in hud_cases {
+        let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        drive(&controller);
+        hud_images.push(capture_hud(
+            &mut cx,
+            &controller,
+            &out_dir.join(format!("{name}.png")),
+        ));
+    }
+    if !hud_images.is_empty() {
+        let pad = 24u32;
+        let single_w = hud_images[0].width();
+        let single_h = hud_images[0].height();
+        let mut sheet = dark_backdrop(
+            single_w + pad * 2,
+            single_h * hud_images.len() as u32 + pad * (hud_images.len() as u32 + 1),
+        );
+        for (index, image) in hud_images.iter().enumerate() {
+            let y = pad + index as u32 * (single_h + pad);
+            image::imageops::overlay(&mut sheet, image, pad as i64, y as i64);
+        }
+        save(&sheet, &out_dir.join("hud-sheet.png"));
+    }
+
     let mut sheet = dark_backdrop(sheet_width, sheet_height);
     for (index, image) in captured.iter().enumerate() {
         let column = index as u32 % columns;
@@ -242,6 +353,48 @@ pub fn run(out_dir: &Path) {
         );
     }
     save(&sheet, &out_dir.join("contact-sheet.png"));
+}
+
+fn capture_hud(
+    cx: &mut gpui::VisualTestAppContext,
+    controller: &Rc<RefCell<Controller>>,
+    out: &Path,
+) -> image::RgbaImage {
+    let handle = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered_at(
+                        point(px(0.), px(0.)),
+                        size(px(HUD_WIDTH), px(HUD_HEIGHT)),
+                    ))),
+                    titlebar: None,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    focus: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
+                    is_resizable: false,
+                    ..Default::default()
+                },
+                |_w, cx| {
+                    cx.new(|_cx| {
+                        let mut view = HudView::new(Rc::clone(controller));
+                        view.settle();
+                        view
+                    })
+                },
+            )
+        })
+        .expect("open_window");
+    let image = cx.capture_screenshot(handle.into()).expect("screenshot");
+    save(&image, out);
+    let (width, height) = (image.width(), image.height());
+    save(
+        &composite(&image, dark_backdrop(width, height)),
+        &out.with_extension("dark.png"),
+    );
+    image
 }
 
 fn webp_fixture(dir: &Path) -> PathBuf {

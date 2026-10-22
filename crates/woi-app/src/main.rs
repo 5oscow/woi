@@ -3,6 +3,7 @@
 mod app;
 mod controller;
 mod debug;
+mod hud;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod theme;
@@ -28,6 +29,9 @@ fn main() {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.snapshots")
             });
             snapshot::run(&dir);
+        }
+        Some("--demo-hud") => {
+            app::run_demo_hud(args.get(1).map(String::as_str).unwrap_or("success"));
         }
         Some("--demo-wheel") => {
             let kind = match args.get(1).map(String::as_str) {
