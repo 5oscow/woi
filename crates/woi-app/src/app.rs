@@ -12,10 +12,14 @@ use gpui::{
 use gpui_platform::application;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use woi_core::{Engine, Format};
-use woi_mac::{DragEvent, DragMonitor, Modifier, Panel, ScreenPoint};
+use woi_mac::{
+    DragEvent, DragMonitor, Modifier, Panel, ScreenPoint, airdrop, choose_folder,
+    copy_paths_to_clipboard, open_terminal, terminal_directory,
+};
 
 use crate::controller::{Controller, Effect, Input, WheelKind};
 use crate::theme::{self};
+use crate::wheel::FileAction;
 use crate::wheel::WheelView;
 
 pub fn cursor_screen_point(cx: &App) -> ScreenPoint {
@@ -170,10 +174,104 @@ fn execute_effects(
                 }
             }
             Effect::RunAction { action, files } => {
-                log::info!("action {:?} on {} files (stub)", action, files.len());
+                run_action(action, files, cx);
             }
         }
     }
+}
+
+#[allow(dead_code)] // fields are consumed by the HUD task that lands next
+#[derive(Debug)]
+pub enum ActionOutcome {
+    CopiedPaths(usize),
+    Done {
+        verb: &'static str,
+        ok: usize,
+        failed: Vec<(PathBuf, String)>,
+        destination: PathBuf,
+    },
+    Failed(String),
+    Dismissed,
+}
+
+fn run_action(action: FileAction, files: Vec<PathBuf>, _cx: &mut AsyncApp) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        log::warn!("action dropped: not on main thread");
+        return;
+    };
+    let outcome = match action {
+        FileAction::CopyPath => {
+            let count = copy_paths_to_clipboard(mtm, &files);
+            log::info!("copied {count} paths to clipboard");
+            ActionOutcome::CopiedPaths(count)
+        }
+        FileAction::Terminal => {
+            let dir = terminal_directory(&files[0]);
+            match open_terminal(mtm, &dir) {
+                Ok(()) => ActionOutcome::Done {
+                    verb: "opened",
+                    ok: files.len(),
+                    failed: Vec::new(),
+                    destination: dir,
+                },
+                Err(error) => ActionOutcome::Failed(error.to_string()),
+            }
+        }
+        FileAction::AirDrop => match airdrop(mtm, &files) {
+            Ok(()) => ActionOutcome::Done {
+                verb: "shared",
+                ok: files.len(),
+                failed: Vec::new(),
+                destination: PathBuf::new(),
+            },
+            Err(error) => ActionOutcome::Failed(error.to_string()),
+        },
+        FileAction::Copy | FileAction::Move => {
+            let verb = if matches!(action, FileAction::Copy) {
+                "copy"
+            } else {
+                "move"
+            };
+            let prompt = if matches!(action, FileAction::Copy) {
+                "Copy"
+            } else {
+                "Move"
+            };
+            let message = format!("Choose where to {verb} {} item(s)", files.len());
+            let initial = files[0].parent().map(PathBuf::from);
+            choose_folder(
+                mtm,
+                prompt,
+                &message,
+                initial.as_deref(),
+                move |chosen| match chosen {
+                    Some(destination) => {
+                        let is_copy = verb == "copy";
+                        let mut ok = 0usize;
+                        let mut failed = Vec::new();
+                        for file in &files {
+                            let result = if is_copy {
+                                woi_core::copy_into(file, &destination)
+                            } else {
+                                woi_core::move_into(file, &destination)
+                            };
+                            match result {
+                                Ok(_) => ok += 1,
+                                Err(error) => {
+                                    log::warn!("{verb} failed for {}: {error}", file.display());
+                                    failed.push((file.clone(), error.to_string()));
+                                }
+                            }
+                        }
+                        log::info!("{verb}d {ok} files to {}", destination.display());
+                    }
+                    None => log::info!("{verb} cancelled"),
+                },
+            );
+            return;
+        }
+    };
+    log::info!("action outcome: {outcome:?}");
 }
 
 pub fn run_resident() {

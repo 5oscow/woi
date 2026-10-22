@@ -20,6 +20,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEv
 objc2-foundation = { version = "0.3.2", default-features = false }
 
 image = { version = "0.25.10", optional = true, default-features = false, features = ["png"] }
+objc2 = "0.6.5"
 
 [features]
 snapshot = ["gpui_platform/test-support", "dep:image"]

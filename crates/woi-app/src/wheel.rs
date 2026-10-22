@@ -54,6 +54,17 @@ impl FileAction {
             FileAction::AirDrop => "AirDrop",
         }
     }
+
+    /// Longer hub line-1 description for this action.
+    pub fn description(self) -> &'static str {
+        match self {
+            FileAction::CopyPath => "Copy path",
+            FileAction::Copy => "Copy to a folder…",
+            FileAction::Move => "Move to a folder…",
+            FileAction::Terminal => "Open Terminal here",
+            FileAction::AirDrop => "AirDrop",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +128,7 @@ fn slice_description(wheel: &Wheel, index: Option<usize>) -> String {
     match index.and_then(|i| wheel.slices.get(i)) {
         Some(slice) => match &slice.id {
             SliceId::Convert(format) => format!("Convert to {}", format.label()),
-            SliceId::Action(action) => action.label().to_string(),
+            SliceId::Action(action) => action.description().to_string(),
         },
         None => kind_title(wheel.kind).to_string(),
     }

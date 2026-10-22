@@ -53,7 +53,16 @@ pub enum Error {
     MonitorUnavailable,
     #[error("the event loop is not running on the main thread")]
     NotMainThread,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Unavailable(&'static str),
+    #[error("AirDrop sharing service unavailable")]
+    AirDropUnavailable,
 }
+
+mod actions;
+pub use actions::*;
 
 const SHIFT_MASK: u64 = 1 << 17;
 const CONTROL_MASK: u64 = 1 << 18;
