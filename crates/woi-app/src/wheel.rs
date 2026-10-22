@@ -12,7 +12,7 @@ use gpui::{
 use woi_core::Format;
 
 use crate::controller::{Controller, WheelKind};
-use crate::theme::{self, color, shift_light};
+use crate::theme::{self, color};
 use gpui::Rgba;
 
 #[derive(Clone, Debug)]

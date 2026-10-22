@@ -4,12 +4,15 @@ pub const WINDOW_SIZE: f32 = 440.0;
 pub const INNER_RADIUS: f32 = 58.0;
 pub const OUTER_RADIUS: f32 = 146.0;
 pub const GAP_PT: f32 = 5.0;
+#[allow(dead_code)]
 pub const SLICE_CORNER_RADIUS: f32 = 11.0;
+#[allow(dead_code)]
 pub const HUB_RADIUS: f32 = 50.0;
 pub const DISC_RADIUS: f32 = OUTER_RADIUS + 10.0;
 pub const MAX_SLICES: usize = 8;
 pub const DROP_GRACE_MS: u64 = 150;
 pub const CLOSE_MS: u64 = 100;
+#[allow(dead_code)]
 pub const CONFIRM_FLASH_MS: f32 = 90.0;
 
 pub const ACCENT_CONVERT: u32 = 0x8B7CFF;
@@ -27,6 +30,7 @@ pub fn color(rgb24: u32, alpha: f32) -> Rgba {
     }
 }
 
+#[allow(dead_code)]
 /// Lighten/darken an RGB triple by `amount` in [-1, 1].
 pub fn shift_light(rgb24: u32, amount: f32) -> u32 {
     let channel = |v: u32| -> u32 {
