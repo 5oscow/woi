@@ -49,6 +49,9 @@ pub enum Input {
     HudTimeout {
         generation: u64,
     },
+    ProgressReveal {
+        generation: u64,
+    },
     HudClicked,
 }
 
@@ -155,6 +158,10 @@ pub enum Effect {
         generation: u64,
         duration: Duration,
     },
+    StartProgressTimer {
+        generation: u64,
+        duration: Duration,
+    },
     RevealInFinder(Vec<PathBuf>),
 }
 
@@ -188,6 +195,7 @@ pub struct Controller {
     pending_job: JobId,
     hud: Option<HudState>,
     hud_generation: u64,
+    hud_visible: bool,
     job_set: Option<JobSet>,
     last_cursor: ScreenPoint,
 }
@@ -200,6 +208,7 @@ impl Controller {
             pending_job: 0,
             hud: None,
             hud_generation: 0,
+            hud_visible: false,
             job_set: None,
             last_cursor: ScreenPoint::default(),
         }
@@ -403,8 +412,9 @@ impl Controller {
                             Effect::HideWheel {
                                 reason: HideReason::Drop,
                             },
-                            Effect::ShowHud {
-                                cursor: self.last_cursor,
+                            Effect::StartProgressTimer {
+                                generation: self.hud_generation,
+                                duration: Duration::from_millis(250),
                             },
                             Effect::RunConvert {
                                 files: paths,
@@ -454,6 +464,22 @@ impl Controller {
                 vec![Effect::UpdateHud]
             }
             Input::ActionFinished(outcome) => self.action_finished(outcome),
+            Input::ProgressReveal { generation } => {
+                if generation == self.hud_generation
+                    && !self.hud_visible
+                    && self.job_set.is_some()
+                    && matches!(self.hud, Some(HudState::Progress { .. }))
+                {
+                    self.hud_visible = true;
+                    return vec![
+                        Effect::ShowHud {
+                            cursor: self.last_cursor,
+                        },
+                        Effect::UpdateHud,
+                    ];
+                }
+                Vec::new()
+            }
             Input::HudTimeout { generation } => {
                 if self.hud.is_some() && generation == self.hud_generation {
                     self.hud = None;
@@ -509,7 +535,11 @@ impl Controller {
                 label: progress_label_for(set),
                 fraction: set_fraction(set),
             });
-            return vec![Effect::UpdateHud];
+            return if self.hud_visible {
+                vec![Effect::UpdateHud]
+            } else {
+                Vec::new()
+            };
         }
         let set = self.job_set.take().unwrap_or_else(|| JobSet {
             first_job: 0,
@@ -524,6 +554,7 @@ impl Controller {
         });
         if set.cancelled == set.total {
             self.hud = None;
+            self.hud_visible = false;
             return vec![Effect::HideHud];
         }
         let ok = set.outputs.len();
@@ -579,13 +610,27 @@ impl Controller {
         };
         self.hud = Some(state);
         self.hud_generation += 1;
-        vec![
-            Effect::UpdateHud,
-            Effect::StartHudTimer {
-                generation: self.hud_generation,
-                duration,
-            },
-        ]
+        if self.hud_visible {
+            vec![
+                Effect::UpdateHud,
+                Effect::StartHudTimer {
+                    generation: self.hud_generation,
+                    duration,
+                },
+            ]
+        } else {
+            self.hud_visible = true;
+            vec![
+                Effect::ShowHud {
+                    cursor: self.last_cursor,
+                },
+                Effect::UpdateHud,
+                Effect::StartHudTimer {
+                    generation: self.hud_generation,
+                    duration,
+                },
+            ]
+        }
     }
 
     fn action_finished(&mut self, outcome: ActionOutcome) -> Vec<Effect> {
@@ -660,13 +705,27 @@ impl Controller {
         };
         self.hud = Some(state);
         self.hud_generation += 1;
-        vec![
-            Effect::UpdateHud,
-            Effect::StartHudTimer {
-                generation: self.hud_generation,
-                duration,
-            },
-        ]
+        if self.hud_visible {
+            vec![
+                Effect::UpdateHud,
+                Effect::StartHudTimer {
+                    generation: self.hud_generation,
+                    duration,
+                },
+            ]
+        } else {
+            self.hud_visible = true;
+            vec![
+                Effect::ShowHud {
+                    cursor: self.last_cursor,
+                },
+                Effect::UpdateHud,
+                Effect::StartHudTimer {
+                    generation: self.hud_generation,
+                    duration,
+                },
+            ]
+        }
     }
 }
 
@@ -966,7 +1025,7 @@ mod tests {
         assert!(
             forwarded
                 .iter()
-                .any(|e| matches!(e, Effect::ShowHud { .. }))
+                .any(|e| matches!(e, Effect::StartProgressTimer { .. }))
         );
         assert!(
             forwarded
@@ -1141,7 +1200,14 @@ mod hud_tests {
         let mut controller = controller();
         let file = touch("a.jpg");
         let effects = open_and_drop(&mut controller, vec![file]);
-        assert!(effects.iter().any(|e| matches!(e, Effect::ShowHud { .. })));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartProgressTimer { .. }))
+        );
+        // delayed reveal: progress pill only after the timer fires
+        let reveal = controller.update(Input::ProgressReveal { generation: 1 });
+        assert!(reveal.iter().any(|e| matches!(e, Effect::ShowHud { .. })));
         match effects.last().unwrap() {
             Effect::RunConvert { first_job, .. } => assert_eq!(*first_job, 1),
             other => panic!("expected RunConvert, got {other:?}"),

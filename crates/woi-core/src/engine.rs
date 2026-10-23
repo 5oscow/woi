@@ -55,6 +55,7 @@ pub struct Engine {
     permit_tx: async_channel::Sender<()>,
     permit_rx: async_channel::Receiver<()>,
     temp_seq: std::sync::atomic::AtomicU64,
+    fallback_dir: Option<PathBuf>,
 }
 
 impl Engine {
@@ -76,6 +77,17 @@ impl Engine {
             .unwrap_or(4);
         let (permit_tx, permit_rx) = async_channel::bounded(capacity);
         Arc::new(Engine {
+            fallback_dir: std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|home| {
+                    let downloads = home.join("Downloads");
+                    if downloads.is_dir() {
+                        downloads
+                    } else {
+                        let desktop = home.join("Desktop");
+                        if desktop.is_dir() { desktop } else { home }
+                    }
+                }),
             backends,
             permit_tx,
             permit_rx,
@@ -172,7 +184,26 @@ impl Engine {
         std::fs::create_dir_all(&dir).map_err(Error::Io)?;
         let tmp = self.unique_temp_path(&job.input, job.to.extension(), &dir);
         let ctl = Control::new(Arc::clone(cancel), tx.clone());
-        let result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+        let mut tmp = tmp;
+        let mut dir = dir;
+        let mut result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+        if let Err(Error::Io(error)) = &result
+            && error.kind() == std::io::ErrorKind::PermissionDenied
+            && let Some(fallback) = self.fallback_dir()
+        {
+            if let Err(error) = std::fs::create_dir_all(&fallback) {
+                log::warn!("fallback dir {}: {error}", fallback.display());
+            } else {
+                log::info!(
+                    "output fallback: {} -> {}",
+                    dir.display(),
+                    fallback.display()
+                );
+                tmp = self.unique_temp_path(&job.input, job.to.extension(), &fallback);
+                dir = fallback;
+                result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+            }
+        }
         match result {
             Ok(()) if cancel.load(Ordering::Relaxed) => {
                 remove_path(&tmp);
@@ -227,6 +258,13 @@ pub fn unique_output_path(input: &Path, ext: &str, dir: Option<&Path>) -> PathBu
 }
 
 impl Engine {
+    /// Directory for outputs when the input's folder is not writable.
+    /// Defaults to ~/Downloads, else ~/Desktop, else $HOME. `with_fallback_dir`
+    /// overrides it (tests inject a temp dir).
+    pub fn fallback_dir(&self) -> Option<PathBuf> {
+        self.fallback_dir.clone()
+    }
+
     /// `.<stem>.<ext>.woi-part` in `dir`, made unique across concurrent jobs
     /// by a per-engine sequence number.
     fn unique_temp_path(&self, input: &Path, ext: &str, dir: &Path) -> PathBuf {

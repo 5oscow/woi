@@ -347,6 +347,23 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 })
                 .detach();
             }
+            Effect::StartProgressTimer {
+                generation,
+                duration,
+            } => {
+                let tx = shell.app_tx.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor().timer(duration).await;
+                    if let Err(error) = tx
+                        .send(AppMessage::Ctrl(Input::ProgressReveal { generation }))
+                        .await
+                    {
+                        log::debug!("progress reveal send failed: {error}");
+                    }
+                    cx.update(|_cx| {});
+                })
+                .detach();
+            }
             Effect::StartHudTimer {
                 generation,
                 duration,
