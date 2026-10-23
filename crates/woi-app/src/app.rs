@@ -542,6 +542,7 @@ fn effect_sink(
 ) -> Rc<dyn Fn(Vec<crate::controller::Effect>)> {
     let tx = tx.clone();
     Rc::new(move |effects| {
+        log::info!("effect sink: forwarding {} effect(s)", effects.len());
         if let Err(error) = tx.try_send(AppMessage::Effects(effects)) {
             log::warn!("effect sink send failed: {error}");
         }
@@ -580,6 +581,13 @@ fn install_status_item() -> Option<woi_mac::StatusItem> {
 }
 
 pub fn run_resident() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}", loc.file(), loc.line()))
+            .unwrap_or_else(|| "unknown".into());
+        log::error!("PANIC at {location}: {info}");
+    }));
     application().run(|cx: &mut App| {
         cx.set_activation_policy(ActivationPolicy::Accessory);
         let engine = Engine::new();
@@ -588,15 +596,16 @@ pub fn run_resident() {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
+        let sink = effect_sink(&app_tx);
         let Ok((wheel, wheel_panel)) =
-            open_wheel_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+            open_wheel_window(cx, Rc::clone(&controller), Rc::clone(&sink))
         else {
             log::error!("wheel window failed");
             cx.quit();
             return;
         };
-        let Ok((hud, hud_panel)) =
-            open_hud_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller), Rc::clone(&sink))
         else {
             log::error!("hud window failed");
             cx.quit();
@@ -612,7 +621,6 @@ pub fn run_resident() {
             }
         };
         let status_item = install_status_item();
-        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller,
             wheel,
@@ -664,6 +672,7 @@ pub fn run_resident() {
                     match message {
                         AppMessage::Ctrl(input) => dispatch(&shell_for_dispatch, input, cx),
                         AppMessage::Effects(effects) => {
+                            log::info!("effects received: {}", effects.len());
                             execute_effects(&shell_for_dispatch, effects, cx)
                         }
                         AppMessage::Transfer {
