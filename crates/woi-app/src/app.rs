@@ -38,6 +38,7 @@ pub fn cursor_screen_point(cx: &App) -> ScreenPoint {
 fn open_wheel_window(
     cx: &mut App,
     controller: Rc<RefCell<Controller>>,
+    sink: Rc<dyn Fn(Vec<crate::controller::Effect>)>,
 ) -> Result<(gpui::WindowHandle<WheelView>, Rc<Panel>), String> {
     let bounds = Bounds::centered_at(
         Point::new(px(200.), px(200.)),
@@ -56,7 +57,14 @@ fn open_wheel_window(
                 is_resizable: false,
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_cx| WheelView::new(controller)),
+            |_window, cx| {
+                let sink = sink.clone();
+                cx.new(|_cx| {
+                    let mut view = WheelView::new(controller);
+                    view.effect_sink = Some(sink);
+                    view
+                })
+            },
         )
         .map_err(|error| format!("open_window: {error}"))?;
     let panel = handle
@@ -117,6 +125,7 @@ struct Shell {
 
 enum AppMessage {
     Ctrl(Input),
+    Effects(Vec<crate::controller::Effect>),
     Transfer {
         copy: bool,
         files: Vec<PathBuf>,
@@ -127,6 +136,7 @@ enum AppMessage {
 fn open_hud_window(
     cx: &mut App,
     controller: Rc<RefCell<Controller>>,
+    sink: Rc<dyn Fn(Vec<crate::controller::Effect>)>,
 ) -> Result<(gpui::WindowHandle<HudView>, Rc<Panel>), String> {
     let bounds = Bounds::centered_at(
         Point::new(px(200.), px(200.)),
@@ -145,7 +155,14 @@ fn open_hud_window(
                 is_resizable: false,
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_cx| HudView::new(controller)),
+            |_window, cx| {
+                let sink = sink.clone();
+                cx.new(|_cx| {
+                    let mut view = HudView::new(controller);
+                    view.effect_sink = Some(sink);
+                    view
+                })
+            },
         )
         .map_err(|error| format!("open_window: {error}"))?;
     let panel = handle
@@ -269,8 +286,8 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                     log::debug!("wheel notify failed: {error}");
                 }
             }
-            Effect::HideWheel => {
-                log::info!("wheel hidden");
+            Effect::HideWheel { reason } => {
+                log::info!("wheel hidden (reason={reason:?})");
                 if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
                     view.begin_close();
                     cx.notify();
@@ -357,7 +374,15 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 to,
                 first_job,
             } => {
-                log::info!("jobs started: {} file(s) -> {}", files.len(), to.label());
+                let from: Vec<_> = files
+                    .iter()
+                    .filter_map(|file| woi_core::detect(file).map(|file| file.label()))
+                    .collect();
+                log::info!(
+                    "RunConvert: {} file(s) {from:?} -> {}",
+                    files.len(),
+                    to.label()
+                );
                 for (index, file) in files.into_iter().enumerate() {
                     let job = woi_core::Job {
                         input: file.clone(),
@@ -512,6 +537,17 @@ fn run_action(action: FileAction, files: Vec<PathBuf>, shell: &Rc<Shell>, cx: &m
     dispatch(shell, Input::ActionFinished(outcome), cx);
 }
 
+fn effect_sink(
+    tx: &async_channel::Sender<AppMessage>,
+) -> Rc<dyn Fn(Vec<crate::controller::Effect>)> {
+    let tx = tx.clone();
+    Rc::new(move |effects| {
+        if let Err(error) = tx.try_send(AppMessage::Effects(effects)) {
+            log::warn!("effect sink send failed: {error}");
+        }
+    })
+}
+
 fn outcome_kind(outcome: &crate::controller::ActionOutcome) -> &'static str {
     use crate::controller::ActionOutcome;
     match outcome {
@@ -552,12 +588,16 @@ pub fn run_resident() {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let Ok((wheel, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+        let Ok((wheel, wheel_panel)) =
+            open_wheel_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        else {
             log::error!("wheel window failed");
             cx.quit();
             return;
         };
-        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+        let Ok((hud, hud_panel)) =
+            open_hud_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        else {
             log::error!("hud window failed");
             cx.quit();
             return;
@@ -623,6 +663,9 @@ pub fn run_resident() {
                     };
                     match message {
                         AppMessage::Ctrl(input) => dispatch(&shell_for_dispatch, input, cx),
+                        AppMessage::Effects(effects) => {
+                            execute_effects(&shell_for_dispatch, effects, cx)
+                        }
                         AppMessage::Transfer {
                             copy,
                             files,
@@ -681,12 +724,16 @@ pub fn debug_resident_show() {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let Ok((wheel, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+        let Ok((wheel, wheel_panel)) =
+            open_wheel_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        else {
             log::error!("wheel window failed");
             cx.quit();
             return;
         };
-        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+        let Ok((hud, hud_panel)) =
+            open_hud_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        else {
             log::error!("hud window failed");
             cx.quit();
             return;
@@ -731,7 +778,13 @@ pub fn debug_resident_show() {
                 cx.background_executor()
                     .timer(Duration::from_millis(1500))
                     .await;
-                execute_effects(&shell, vec![Effect::HideWheel], cx);
+                execute_effects(
+                    &shell,
+                    vec![Effect::HideWheel {
+                        reason: crate::controller::HideReason::Cancel,
+                    }],
+                    cx,
+                );
                 cx.background_executor()
                     .timer(Duration::from_millis(400))
                     .await;
@@ -740,6 +793,159 @@ pub fn debug_resident_show() {
         })
         .detach();
     });
+}
+
+pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
+    let success = std::rc::Rc::new(std::cell::Cell::new(false));
+    let success_for_run = std::rc::Rc::clone(&success);
+    application().run(move |cx: &mut App| {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let engine = Engine::new();
+        let outputs = {
+            let engine = engine.clone();
+            move |format: Format| engine.outputs_for(format)
+        };
+        let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
+        let sink = effect_sink(&app_tx);
+        let Ok((wheel, wheel_panel)) =
+            open_wheel_window(cx, Rc::clone(&controller), Rc::clone(&sink))
+        else {
+            log::error!("wheel window failed");
+            cx.quit();
+            return;
+        };
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller), Rc::clone(&sink))
+        else {
+            log::error!("hud window failed");
+            cx.quit();
+            return;
+        };
+        let shell = Rc::new(Shell {
+            controller: Rc::clone(&controller),
+            wheel,
+            hud,
+            wheel_panel,
+            hud_panel,
+            engine,
+            app_tx: app_tx.clone(),
+            status_item: None,
+        });
+        let shell_for_loop = Rc::clone(&shell);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                let Ok(message) = app_rx.recv().await else {
+                    break;
+                };
+                match message {
+                    AppMessage::Ctrl(input) => dispatch(&shell_for_loop, input, cx),
+                    AppMessage::Effects(effects) => execute_effects(&shell_for_loop, effects, cx),
+                    AppMessage::Transfer { .. } => {}
+                }
+            }
+        })
+        .detach();
+        let success = success_for_run;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let cursor = cx.update(|_cx| {
+                let sample = woi_mac::sample_input();
+                ScreenPoint {
+                    x: sample.cursor.x,
+                    y: sample.cursor.y,
+                }
+            });
+            dispatch(
+                &shell,
+                Input::DragStarted {
+                    files: vec![input.clone()],
+                    cursor,
+                },
+                cx,
+            );
+            let modifier = match kind {
+                WheelKind::Convert => woi_mac::Modifier::Shift,
+                WheelKind::Tools => woi_mac::Modifier::Command,
+                WheelKind::Actions => woi_mac::Modifier::Control,
+            };
+            dispatch(&shell, Input::ModifierPressed { modifier, cursor }, cx);
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            // invoke the real drop path on slice `slice`
+            cx.update(|cx| {
+                let count = controller
+                    .borrow()
+                    .wheel()
+                    .map(|wheel| wheel.slices.len())
+                    .unwrap_or(0);
+                if count == 0 {
+                    log::error!("harness: no slices");
+                    return;
+                }
+                let per = std::f32::consts::TAU / count as f32;
+                let radius = (theme::INNER_RADIUS + theme::OUTER_RADIUS) / 2.0;
+                let angle = per * slice.min(count - 1) as f32;
+                let offset = (radius * angle.sin(), -radius * angle.cos());
+                if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
+                    view.drop_at(vec![input.clone()], offset, cx);
+                }) {
+                    log::error!("harness drop failed: {error}");
+                }
+            });
+            // poll for a terminal HUD state (max 10 s)
+            let mut result = "timeout";
+            for _ in 0..50 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let kind = controller.borrow().hud().map(|state| match state {
+                    crate::controller::HudState::Progress { .. } => "progress",
+                    crate::controller::HudState::Success { .. } => "success",
+                    crate::controller::HudState::Warning { .. } => "warning",
+                    crate::controller::HudState::Error { .. } => "error",
+                });
+                if matches!(kind, Some("success" | "warning" | "error")) {
+                    result = kind.unwrap_or("unknown");
+                    break;
+                }
+            }
+            println!("result: {result}");
+            if result == "success" {
+                success.set(true);
+            }
+            // newest sibling with a different extension
+            if let Some(parent) = input.parent()
+                && let Ok(mut entries) = std::fs::read_dir(parent).map(|it| {
+                    it.filter_map(|entry| entry.ok())
+                        .filter(|entry| {
+                            entry.path() != input && entry.path().extension() != input.extension()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            {
+                entries.sort_by_key(|entry| {
+                    entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                });
+                if let Some(newest) = entries.last() {
+                    println!("converted: {}", newest.path().display());
+                }
+            }
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let wheel_parked = !shell.wheel_panel.is_shown();
+            let hud_visible = shell.hud_panel.is_shown();
+            println!("wheel parked={wheel_parked} hud_visible={hud_visible}");
+            if !wheel_parked {
+                success.set(false);
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    std::process::exit(if success.get() { 0 } else { 1 });
 }
 
 pub fn run_demo_hud(preset: &str) {
@@ -752,7 +958,9 @@ pub fn run_demo_hud(preset: &str) {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+        let Ok((hud, hud_panel)) =
+            open_hud_window(cx, Rc::clone(&controller), Rc::new(|_effects| {}))
+        else {
             log::error!("hud window failed");
             cx.quit();
             return;
@@ -837,17 +1045,21 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
             move |format: Format| engine.outputs_for(format)
         };
         let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
-        let Ok((handle, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
+        let sink = effect_sink(&app_tx);
+        let Ok((handle, wheel_panel)) =
+            open_wheel_window(cx, Rc::clone(&controller), Rc::clone(&sink))
+        else {
             log::error!("wheel window failed");
             cx.quit();
             return;
         };
-        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller), Rc::clone(&sink))
+        else {
             log::error!("hud window failed");
             cx.quit();
             return;
         };
-        let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller: Rc::clone(&controller),
             wheel: handle,
@@ -864,6 +1076,9 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
                 while let Ok(message) = app_rx.recv().await {
                     match message {
                         AppMessage::Ctrl(input) => dispatch(&shell_for_loop, input, cx),
+                        AppMessage::Effects(effects) => {
+                            execute_effects(&shell_for_loop, effects, cx)
+                        }
                         AppMessage::Transfer { .. } => {}
                     }
                 }

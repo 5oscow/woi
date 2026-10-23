@@ -5,6 +5,8 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
 use gpui::{
     Background, Context, Path, PathBuilder, Pixels, Render, SharedString, Window, canvas, div,
     point, prelude::*, px,
@@ -144,6 +146,7 @@ pub struct WheelView {
     last_frame: Instant,
     #[allow(clippy::type_complexity)]
     pub glass: Option<std::rc::Rc<woi_mac::GlassBackdrop>>,
+    pub effect_sink: Option<std::rc::Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
     #[allow(clippy::type_complexity)]
     pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
     pub demo_mode: bool,
@@ -159,6 +162,7 @@ impl WheelView {
             last_hover: None,
             last_frame: Instant::now(),
             glass: None,
+            effect_sink: None,
             demo_quit: None,
             demo_mode: false,
         }
@@ -179,7 +183,9 @@ impl WheelView {
     }
 
     pub fn begin_close(&mut self) {
-        self.closing_at = Some(Instant::now());
+        if self.closing_at.is_none() {
+            self.closing_at = Some(Instant::now());
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -245,13 +251,7 @@ impl WheelView {
             position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
             position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
         );
-        self.dispatch(
-            crate::controller::Input::Dropped {
-                paths: paths.paths().to_vec(),
-                offset,
-            },
-            cx,
-        );
+        self.drop_at(paths.paths().to_vec(), offset, cx);
     }
 
     fn on_mouse_down(
@@ -275,13 +275,46 @@ impl WheelView {
         }
     }
 
+    /// Same path as `on_drop` — the e2e harness calls this directly.
+    pub fn drop_at(&mut self, paths: Vec<PathBuf>, offset: (f32, f32), cx: &mut Context<Self>) {
+        let count = self
+            .controller
+            .borrow()
+            .wheel()
+            .map(|wheel| wheel.slices.len())
+            .unwrap_or(0);
+        let target = match hit_test(offset, count) {
+            Hit::Slice(index) => format!("slice={index}"),
+            Hit::Hub => "hub".to_string(),
+        };
+        log::info!("drop received: {target}, files={}", paths.len());
+        self.dispatch(crate::controller::Input::Dropped { paths, offset }, cx);
+    }
+
     fn dispatch(&mut self, input: crate::controller::Input, cx: &mut Context<Self>) {
         let effects = self.controller.borrow_mut().update(input);
-        for effect in effects {
-            match effect {
-                crate::controller::Effect::UpdateWheel => cx.notify(),
-                crate::controller::Effect::HideWheel => self.begin_close(),
-                _ => {}
+        if let Some(sink) = self.effect_sink.clone() {
+            let mut notified = false;
+            let mut closed = false;
+            crate::controller::route_effects(
+                effects,
+                &mut || notified = true,
+                &mut || closed = true,
+                sink.as_ref(),
+            );
+            if notified {
+                cx.notify();
+            }
+            if closed {
+                self.begin_close();
+            }
+        } else {
+            for effect in effects {
+                match effect {
+                    crate::controller::Effect::UpdateWheel => cx.notify(),
+                    crate::controller::Effect::HideWheel { .. } => self.begin_close(),
+                    _ => {}
+                }
             }
         }
     }

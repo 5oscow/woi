@@ -22,6 +22,7 @@ pub struct HudView {
     opened_at: Instant,
     closing_at: Option<Instant>,
     pub glass: Option<Rc<woi_mac::GlassBackdrop>>,
+    pub effect_sink: Option<Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
 }
 
 impl HudView {
@@ -31,6 +32,7 @@ impl HudView {
             opened_at: Instant::now(),
             closing_at: None,
             glass: None,
+            effect_sink: None,
         }
     }
 
@@ -66,12 +68,29 @@ impl HudView {
             .controller
             .borrow_mut()
             .update(crate::controller::Input::HudClicked);
-        for effect in &effects {
-            if matches!(effect, crate::controller::Effect::HideHud) {
+        if let Some(sink) = self.effect_sink.clone() {
+            let mut notified = false;
+            let mut closed = false;
+            crate::controller::route_effects(
+                effects,
+                &mut || notified = true,
+                &mut || closed = true,
+                sink.as_ref(),
+            );
+            if notified {
+                cx.notify();
+            }
+            if closed {
                 self.begin_close();
             }
+        } else {
+            for effect in &effects {
+                if matches!(effect, crate::controller::Effect::HideHud) {
+                    self.begin_close();
+                }
+            }
+            cx.notify();
         }
-        cx.notify();
     }
 }
 

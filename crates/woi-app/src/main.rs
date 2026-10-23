@@ -92,6 +92,27 @@ fn main() {
             snapshot::run(&dir);
         }
         Some("--debug-resident-show") => app::debug_resident_show(),
+        Some("--debug-resident-drop") => {
+            let file = args
+                .get(1)
+                .expect("usage: --debug-resident-drop <file> [--slice N] [--kind convert|actions]");
+            let slice = args
+                .iter()
+                .position(|a| a == "--slice")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let kind = match args
+                .iter()
+                .position(|a| a == "--kind")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+            {
+                Some("actions") => crate::controller::WheelKind::Actions,
+                _ => crate::controller::WheelKind::Convert,
+            };
+            app::debug_resident_drop(std::path::PathBuf::from(file), kind, slice);
+        }
         Some("--demo-hud") => {
             app::run_demo_hud(args.get(1).map(String::as_str).unwrap_or("success"));
         }

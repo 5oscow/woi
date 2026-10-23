@@ -95,6 +95,37 @@ pub enum HudState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HideReason {
+    Drop,
+    Cancel,
+    GraceExpired,
+}
+
+/// Routes controller effects: view-local ones via `notify`/`begin_close`,
+/// everything else (including Hide* so the app can park panels) to `sink`.
+pub fn route_effects(
+    effects: Vec<Effect>,
+    notify: &mut dyn FnMut(),
+    begin_close: &mut dyn FnMut(),
+    sink: &dyn Fn(Vec<Effect>),
+) {
+    let mut forwarded = Vec::new();
+    for effect in effects {
+        match effect {
+            Effect::UpdateWheel | Effect::UpdateHud => notify(),
+            effect @ (Effect::HideWheel { .. } | Effect::HideHud) => {
+                begin_close();
+                forwarded.push(effect);
+            }
+            effect => forwarded.push(effect),
+        }
+    }
+    if !forwarded.is_empty() {
+        sink(forwarded);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     ShowWheel {
@@ -102,7 +133,9 @@ pub enum Effect {
         cursor: ScreenPoint,
     },
     UpdateWheel,
-    HideWheel,
+    HideWheel {
+        reason: HideReason,
+    },
     StartGraceTimer(Duration),
     RunConvert {
         files: Vec<PathBuf>,
@@ -367,7 +400,9 @@ impl Controller {
                             fraction: 0.0,
                         });
                         vec![
-                            Effect::HideWheel,
+                            Effect::HideWheel {
+                                reason: HideReason::Drop,
+                            },
                             Effect::ShowHud {
                                 cursor: self.last_cursor,
                             },
@@ -379,19 +414,25 @@ impl Controller {
                         ]
                     }
                     Some(SliceId::Action(action)) => vec![
-                        Effect::HideWheel,
+                        Effect::HideWheel {
+                            reason: HideReason::Drop,
+                        },
                         Effect::RunAction {
                             action: *action,
                             files: paths,
                         },
                     ],
-                    None => vec![Effect::HideWheel],
+                    None => vec![Effect::HideWheel {
+                        reason: HideReason::Cancel,
+                    }],
                 }
             }
             Input::GraceExpired => {
                 if self.open.as_ref().is_some_and(|open| open.grace_started) {
                     self.open = None;
-                    vec![Effect::HideWheel]
+                    vec![Effect::HideWheel {
+                        reason: HideReason::GraceExpired,
+                    }]
                 } else {
                     Vec::new()
                 }
@@ -810,7 +851,12 @@ mod tests {
         let effects = controller.update(Input::DragEnded);
         assert!(matches!(effects[0], Effect::StartGraceTimer(_)));
         let effects = controller.update(Input::GraceExpired);
-        assert_eq!(effects, vec![Effect::HideWheel]);
+        assert_eq!(
+            effects,
+            vec![Effect::HideWheel {
+                reason: HideReason::GraceExpired
+            }]
+        );
         assert!(!controller.is_open());
     }
 
@@ -869,6 +915,109 @@ mod tests {
     }
 
     #[test]
+    fn route_effects_keeps_local_and_forwards_rest() {
+        let forwarded = std::cell::RefCell::new(Vec::new());
+        let mut notified = 0;
+        let mut closed = 0;
+        route_effects(
+            vec![
+                Effect::UpdateWheel,
+                Effect::HideWheel {
+                    reason: HideReason::Drop,
+                },
+                Effect::RunConvert {
+                    files: vec![],
+                    to: Format::Png,
+                    first_job: 1,
+                },
+                Effect::UpdateHud,
+            ],
+            &mut || notified += 1,
+            &mut || closed += 1,
+            &|effects| forwarded.borrow_mut().extend(effects),
+        );
+        assert_eq!(notified, 2);
+        assert_eq!(closed, 1);
+        assert!(matches!(
+            forwarded.borrow().as_slice(),
+            [Effect::HideWheel { .. }, Effect::RunConvert { .. }]
+        ));
+    }
+
+    #[test]
+    fn route_drop_on_slice_forwards_convert_hud_hide() {
+        let mut controller = controller();
+        start(&mut controller);
+        let effects = controller.update(Input::Dropped {
+            paths: vec![jpg()],
+            offset: (0.0, -101.0),
+        });
+        let forwarded = std::cell::RefCell::new(Vec::new());
+        route_effects(effects, &mut || {}, &mut || {}, &|effects| {
+            forwarded.borrow_mut().extend(effects)
+        });
+        let forwarded = forwarded.into_inner();
+        assert!(forwarded.iter().any(|e| matches!(
+            e,
+            Effect::HideWheel {
+                reason: HideReason::Drop
+            }
+        )));
+        assert!(
+            forwarded
+                .iter()
+                .any(|e| matches!(e, Effect::ShowHud { .. }))
+        );
+        assert!(
+            forwarded
+                .iter()
+                .any(|e| matches!(e, Effect::RunConvert { .. }))
+        );
+    }
+
+    #[test]
+    fn route_hub_drop_forwards_only_hide() {
+        let mut controller = controller();
+        start(&mut controller);
+        let effects = controller.update(Input::Dropped {
+            paths: vec![jpg()],
+            offset: (10.0, 0.0),
+        });
+        let forwarded = std::cell::RefCell::new(Vec::new());
+        route_effects(effects, &mut || {}, &mut || {}, &|effects| {
+            forwarded.borrow_mut().extend(effects)
+        });
+        assert_eq!(
+            forwarded.into_inner(),
+            vec![Effect::HideWheel {
+                reason: HideReason::Cancel
+            }]
+        );
+    }
+
+    #[test]
+    fn route_hud_click_success_forwards_reveal_and_hide() {
+        let mut controller = controller();
+        controller.hud = Some(HudState::Success {
+            title: "Saved x.png".into(),
+            subtitle: "Click".into(),
+            reveal: vec![jpg()],
+        });
+        let effects = controller.update(Input::HudClicked);
+        let forwarded = std::cell::RefCell::new(Vec::new());
+        route_effects(effects, &mut || {}, &mut || {}, &|effects| {
+            forwarded.borrow_mut().extend(effects)
+        });
+        let forwarded = forwarded.into_inner();
+        assert!(
+            forwarded
+                .iter()
+                .any(|e| matches!(e, Effect::RevealInFinder(_)))
+        );
+        assert!(forwarded.iter().any(|e| matches!(e, Effect::HideHud)));
+    }
+
+    #[test]
     fn drop_on_hub_cancels() {
         let mut controller = controller();
         start(&mut controller);
@@ -876,7 +1025,12 @@ mod tests {
             paths: vec![jpg()],
             offset: (10.0, 0.0),
         });
-        assert_eq!(effects, vec![Effect::HideWheel]);
+        assert_eq!(
+            effects,
+            vec![Effect::HideWheel {
+                reason: HideReason::Cancel
+            }]
+        );
     }
 
     #[test]
