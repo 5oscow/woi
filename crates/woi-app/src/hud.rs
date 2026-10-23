@@ -4,10 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Context, PathBuilder, Render, Window, canvas, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px,
-};
+use gpui::{Context, PathBuilder, Render, Window, canvas, div, point, prelude::*, px};
 
 use crate::controller::{Controller, HudState};
 use crate::theme::{self, color};
@@ -24,6 +21,7 @@ pub struct HudView {
     controller: Rc<RefCell<Controller>>,
     opened_at: Instant,
     closing_at: Option<Instant>,
+    pub glass: Option<Rc<woi_mac::GlassBackdrop>>,
 }
 
 impl HudView {
@@ -32,6 +30,7 @@ impl HudView {
             controller,
             opened_at: Instant::now(),
             closing_at: None,
+            glass: None,
         }
     }
 
@@ -204,7 +203,23 @@ impl Render for HudView {
         {
             window.request_animation_frame();
         }
+        if let Some(glass) = &self.glass {
+            glass.set_frame(
+                woi_mac::ScreenRect {
+                    x: ((HUD_WIDTH - PILL_WIDTH) / 2.0) as f64,
+                    y: ((HUD_HEIGHT - PILL_HEIGHT) / 2.0 + rise) as f64,
+                    width: PILL_WIDTH as f64,
+                    height: PILL_HEIGHT as f64,
+                },
+                32.0,
+                opacity,
+            );
+        }
 
+        let ink = theme::ink(matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ));
         let (title, subtitle, is_progress, fraction, glyph_kind) = match &state {
             HudState::Progress { label, fraction } => (
                 label.clone(),
@@ -231,7 +246,7 @@ impl Render for HudView {
                 let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
                 if is_progress {
                     if let Some(track) = ring_path(cx, cy, 10.0, 1.0) {
-                        window.paint_path(track, color(0xffffff, 0.14));
+                        window.paint_path(track, color(ink, 0.14));
                     }
                     if let Some(arc) = ring_path(cx, cy, 10.0, fraction.max(0.04)) {
                         window.paint_path(arc, color(theme::ACCENT_CONVERT, 1.0));
@@ -248,7 +263,7 @@ impl Render for HudView {
                     }
                     let detail_color = match detail {
                         GlyphDetail::Check | GlyphDetail::Bang => color(0x0C0C11, 1.0),
-                        GlyphDetail::Cross => color(0xffffff, 1.0),
+                        GlyphDetail::Cross => color(ink, 1.0),
                     };
                     let path = match detail {
                         GlyphDetail::Check => check_path(cx, cy, 22.0),
@@ -278,13 +293,8 @@ impl Render for HudView {
                     .h(px(PILL_HEIGHT))
                     .rounded(px(22.0))
                     .border_1()
-                    .border_color(color(0xffffff, 0.10))
-                    .shadow_lg()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(color(0x23232B, 0.92), 0.0),
-                        linear_color_stop(color(0x15151B, 0.92), 1.0),
-                    ))
+                    .border_color(color(ink, 0.14))
+                    .bg(color(ink, 0.10))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -299,7 +309,7 @@ impl Render for HudView {
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color(0xffffff, 0.94))
+                                    .text_color(color(ink, 0.94))
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .overflow_hidden()
@@ -309,7 +319,7 @@ impl Render for HudView {
                                 this.child(
                                     div()
                                         .text_size(px(11.5))
-                                        .text_color(color(0xffffff, 0.55))
+                                        .text_color(color(ink, 0.55))
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .overflow_hidden()

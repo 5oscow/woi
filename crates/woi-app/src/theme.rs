@@ -16,8 +16,6 @@ pub const CLOSE_MS: u64 = 100;
 pub const CONFIRM_FLASH_MS: f32 = 90.0;
 
 pub const ACCENT_CONVERT: u32 = 0x8B7CFF;
-pub const ACCENT_TOOLS: u32 = 0x34D399;
-pub const ACCENT_ACTIONS: u32 = 0xFBBF24;
 
 /// Typed color: 0xRRGGBB + alpha. Never pass 8-digit hex to rgb()/rgba() directly.
 pub fn color(rgb24: u32, alpha: f32) -> Rgba {
@@ -52,6 +50,11 @@ pub fn hsla(rgb24: u32, alpha: f32) -> Hsla {
     color(rgb24, alpha).into()
 }
 
+/// Ink colour for the current appearance: white on dark, black on light.
+pub fn ink(dark: bool) -> u32 {
+    if dark { 0xFFFFFF } else { 0x000000 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +68,12 @@ mod tests {
         assert!((c.a - 0.92).abs() < 0.001);
         let white = color(0xFFFFFF, 1.0);
         assert_eq!((white.r, white.g, white.b, white.a), (1.0, 1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn ink_variants() {
+        assert_eq!(ink(true), 0xFFFFFF);
+        assert_eq!(ink(false), 0x000000);
     }
 
     #[test]

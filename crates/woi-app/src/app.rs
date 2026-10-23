@@ -75,9 +75,27 @@ fn open_wheel_window(
     let panel = Rc::new(panel);
     {
         let panel = Rc::clone(&panel);
-        cx.spawn(async move |_cx: &mut AsyncApp| {
+        cx.spawn(async move |cx: &mut AsyncApp| {
             panel.configure_overlay();
             panel.park();
+            let glass = woi_mac::GlassBackdrop::install(
+                &panel,
+                woi_mac::ScreenRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: theme::WINDOW_SIZE as f64,
+                    height: theme::WINDOW_SIZE as f64,
+                },
+                theme::DISC_RADIUS as f64,
+            );
+            cx.update(|cx| {
+                if let Err(error) = handle.update(cx, |view, _w, cx| {
+                    view.glass = glass.map(std::rc::Rc::new);
+                    cx.notify();
+                }) {
+                    log::debug!("wheel glass attach failed: {error}");
+                }
+            });
         })
         .detach();
     }
@@ -146,9 +164,27 @@ fn open_hud_window(
     let panel = Rc::new(panel);
     {
         let panel = Rc::clone(&panel);
-        cx.spawn(async move |_cx: &mut AsyncApp| {
+        cx.spawn(async move |cx: &mut AsyncApp| {
             panel.configure_overlay();
             panel.park();
+            let glass = woi_mac::GlassBackdrop::install(
+                &panel,
+                woi_mac::ScreenRect {
+                    x: ((HUD_WIDTH - 300.0) / 2.0) as f64,
+                    y: ((HUD_HEIGHT - 64.0) / 2.0) as f64,
+                    width: 300.0,
+                    height: 64.0,
+                },
+                32.0,
+            );
+            cx.update(|cx| {
+                if let Err(error) = handle.update(cx, |view, _w, cx| {
+                    view.glass = glass.map(std::rc::Rc::new);
+                    cx.notify();
+                }) {
+                    log::debug!("hud glass attach failed: {error}");
+                }
+            });
         })
         .detach();
     }

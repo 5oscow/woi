@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Background, Context, Path, PathBuilder, Pixels, Render, SharedString, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px,
+    point, prelude::*, px,
 };
 use woi_core::Format;
 
 use crate::controller::{Controller, WheelKind};
-use crate::theme::{self, color, hsla, shift_light};
+use crate::theme::{self, color};
 
 #[derive(Clone, Debug)]
 pub struct Slice {
@@ -103,14 +103,6 @@ pub fn hit_test(offset: (f32, f32), count: usize) -> Hit {
     Hit::Slice((angle / per) as usize % count)
 }
 
-pub fn accent(kind: WheelKind) -> u32 {
-    match kind {
-        WheelKind::Convert => theme::ACCENT_CONVERT,
-        WheelKind::Tools => theme::ACCENT_TOOLS,
-        WheelKind::Actions => theme::ACCENT_ACTIONS,
-    }
-}
-
 fn kind_title(kind: WheelKind) -> &'static str {
     match kind {
         WheelKind::Convert => "CONVERT",
@@ -151,6 +143,8 @@ pub struct WheelView {
     last_hover: Option<usize>,
     last_frame: Instant,
     #[allow(clippy::type_complexity)]
+    pub glass: Option<std::rc::Rc<woi_mac::GlassBackdrop>>,
+    #[allow(clippy::type_complexity)]
     pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
     pub demo_mode: bool,
 }
@@ -164,6 +158,7 @@ impl WheelView {
             hover_grow: 0.0,
             last_hover: None,
             last_frame: Instant::now(),
+            glass: None,
             demo_quit: None,
             demo_mode: false,
         }
@@ -482,7 +477,23 @@ impl Render for WheelView {
         }
 
         let center = theme::WINDOW_SIZE / 2.0;
-        let accent = accent(wheel.kind);
+        if let Some(glass) = &self.glass {
+            let disc = theme::DISC_RADIUS as f64 * scale as f64;
+            glass.set_frame(
+                woi_mac::ScreenRect {
+                    x: (center - theme::DISC_RADIUS * scale) as f64,
+                    y: (center - theme::DISC_RADIUS * scale) as f64,
+                    width: 2.0 * disc,
+                    height: 2.0 * disc,
+                },
+                disc,
+                opacity,
+            );
+        }
+        let ink = theme::ink(matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ));
         let count = wheel.slices.len();
         let grow = self.hover_grow;
         let inner_radius = theme::INNER_RADIUS * scale;
@@ -518,7 +529,7 @@ impl Render for WheelView {
             push(
                 ring_outline(center, inner_radius, outer_radius),
                 None,
-                color(0xffffff, 0.05).into(),
+                color(ink, 0.05).into(),
             );
         }
         let hovered_index = hover.filter(|_| self.hover_grow > 0.0 && count > 0);
@@ -529,26 +540,18 @@ impl Render for WheelView {
                 push(
                     outline_for(index, expand * scale, grow * 8.0),
                     None,
-                    color(accent, alpha * grow).into(),
+                    color(ink, alpha * grow).into(),
                 );
             }
         }
         for index in 0..count {
             let hovered = hovered_index == Some(index);
             let fill: Background = if !wheel.slices[index].enabled {
-                color(0xffffff, 0.03).into()
+                color(ink, 0.03).into()
             } else if hovered {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(hsla(shift_light(accent, 0.12), 0.96), 0.0),
-                    linear_color_stop(hsla(accent, 0.88), 1.0),
-                )
+                color(ink, 0.16).into()
             } else {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(hsla(0xffffff, 0.10), 0.0),
-                    linear_color_stop(hsla(0xffffff, 0.04), 1.0),
-                )
+                color(ink, 0.06).into()
             };
             let extra_outer = if hovered { grow * 8.0 } else { 0.0 };
             push(outline_for(index, 0.0, extra_outer), None, fill);
@@ -556,11 +559,7 @@ impl Render for WheelView {
                 push(
                     outline_for(index, 0.0, extra_outer),
                     Some(1.0),
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(hsla(0xffffff, 0.34), 0.0),
-                        linear_color_stop(hsla(0xffffff, 0.04), 1.0),
-                    ),
+                    color(ink, 0.34).into(),
                 );
             }
         }
@@ -568,26 +567,18 @@ impl Render for WheelView {
         push(
             circle_outline(center, theme::DISC_RADIUS * scale - 0.5),
             Some(1.0),
-            linear_gradient(
-                180.0,
-                linear_color_stop(hsla(0xffffff, 0.16), 0.0),
-                linear_color_stop(hsla(0xffffff, 0.0), 0.55),
-            ),
+            color(ink, 0.16).into(),
         );
         let hub_radius = theme::HUB_RADIUS * scale;
         push(
             circle_outline(center, hub_radius),
             None,
-            linear_gradient(
-                180.0,
-                linear_color_stop(hsla(0x23232B, 0.94), 0.0),
-                linear_color_stop(hsla(0x0C0C11, 0.94), 1.0),
-            ),
+            color(ink, 0.06).into(),
         );
         push(
             circle_outline(center, hub_radius + 3.0 * scale),
             Some(2.0),
-            color(accent, 0.70).into(),
+            color(ink, 0.70).into(),
         );
 
         let disc_size = theme::DISC_RADIUS * 2.0 * scale;
@@ -597,10 +588,9 @@ impl Render for WheelView {
             .top(px(center - disc_size / 2.0))
             .size(px(disc_size))
             .rounded_full()
-            .bg(color(0x101016, 0.82))
+            .bg(color(ink, 0.10))
             .border_1()
-            .border_color(color(0xffffff, 0.10))
-            .shadow_lg();
+            .border_color(color(ink, 0.14));
 
         let canvas_el = canvas(
             move |_bounds, _window, _cx| (),
@@ -635,7 +625,7 @@ impl Render for WheelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if hovered && is_light(accent) {
+                    .text_color(if hovered && is_light(ink) {
                         color(0x1B1403, 0.92)
                     } else {
                         color(0xffffff, 0.78 + 0.22 * emphasis)
@@ -671,14 +661,14 @@ impl Render for WheelView {
                     .text_size(px(9.5 * scale))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if hover.is_some() {
-                        color(0xffffff, 0.88)
+                        color(ink, 0.88)
                     } else {
-                        color(0xffffff, 0.55)
+                        color(ink, 0.55)
                     })
                     .when(hover.is_none(), |this| {
                         this.child(
                             div()
-                                .text_color(color(accent, 1.0))
+                                .text_color(color(ink, 1.0))
                                 .child(kind_glyph(wheel.kind)),
                         )
                     })
@@ -699,7 +689,7 @@ impl Render for WheelView {
                     .text_ellipsis()
                     .text_size(px(12.0 * scale))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(color(0xffffff, 0.92))
+                    .text_color(color(ink, 0.92))
                     .child(wheel.subject.clone()),
             );
 
@@ -711,7 +701,7 @@ impl Render for WheelView {
                 .w(px(210.0))
                 .text_center()
                 .text_size(px(12.0 * scale))
-                .text_color(color(0xffffff, 0.70))
+                .text_color(color(ink, 0.70))
                 .child(reason)
         });
 

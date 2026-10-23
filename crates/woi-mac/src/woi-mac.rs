@@ -63,6 +63,8 @@ pub enum Error {
 
 mod actions;
 pub use actions::*;
+mod glass;
+pub use glass::*;
 
 const SHIFT_MASK: u64 = 1 << 17;
 const CONTROL_MASK: u64 = 1 << 18;
@@ -552,6 +554,11 @@ impl Panel {
     /// not click-through) — the park state has alpha 0 + ignoresMouseEvents.
     pub fn is_shown(&self) -> bool {
         self.window.alphaValue() > 0.5 && !self.window.ignoresMouseEvents()
+    }
+
+    /// The underlying NSWindow (main thread only).
+    pub fn window(&self) -> objc2::rc::Retained<NSWindow> {
+        self.window.clone()
     }
 
     pub fn level(&self) -> isize {

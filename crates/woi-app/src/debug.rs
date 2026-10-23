@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use woi_mac::{DragEvent, DragMonitor, Panel, ScreenPoint};
+use woi_mac::{DragEvent, DragMonitor, Panel, ScreenPoint, ScreenRect};
 
 fn cursor_position(cx: &App) -> Point<Pixels> {
     let cocoa = objc2_app_kit::NSEvent::mouseLocation();
@@ -111,6 +111,12 @@ pub fn self_check() {
         }
         // park -> show -> is_shown -> hide regression check (real sequence)
         if let Some(panel) = panel_for_check.borrow().as_ref() {
+            let glass = woi_mac::GlassBackdrop::install(
+                panel,
+                ScreenRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 },
+                16.0,
+            );
+            println!("glass: kind={:?} installed={}", glass.as_ref().map(|g| g.kind()), glass.is_some());
             panel.park();
             let parked = !panel.is_shown();
             panel.show_centered_at(ScreenPoint { x: 400.0, y: 400.0 });
