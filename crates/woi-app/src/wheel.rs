@@ -147,6 +147,7 @@ pub struct WheelView {
     #[allow(clippy::type_complexity)]
     pub glass: Option<std::rc::Rc<woi_mac::GlassBackdrop>>,
     pub effect_sink: Option<std::rc::Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
+    pub glass_fade: bool,
     pub perf_detect_ms: Option<u128>,
     pub perf_open_at: Option<std::time::Instant>,
     perf_frame_at: Option<std::time::Instant>,
@@ -175,6 +176,7 @@ impl WheelView {
             last_frame: Instant::now(),
             glass: None,
             effect_sink: None,
+            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() == Ok("fade"),
             perf_detect_ms: None,
             perf_open_at: None,
             perf_frame_at: None,
@@ -211,7 +213,7 @@ impl WheelView {
             self.closing_at = Some(Instant::now());
             if self.perf_frame_n > 0 {
                 log::info!(
-                    "wheel open perf: detect->show={}ms show->frame={}ms frames={} mean={:.1}ms max={}ms hover_mean={:.1}ms hover_max={}ms",
+                    "wheel open perf: detect->show={}ms show->frame={}ms open_anim frames={} mean={:.1}ms max={}ms hover_mean={:.1}ms hover_max={}ms",
                     self.perf_detect_ms.unwrap_or(0),
                     self.last_first_frame_ms,
                     self.perf_frame_n,
@@ -526,7 +528,7 @@ impl Render for WheelView {
             }
             if let Some(prev) = self.perf_frame_at {
                 let dt = prev.elapsed().as_millis();
-                if dt > 0 && dt < 2000 {
+                if dt > 0 && now.duration_since(open_at).as_millis() <= 220 {
                     self.perf_frame_n += 1;
                     self.perf_frame_mean_ms +=
                         (dt as f64 - self.perf_frame_mean_ms) / self.perf_frame_n as f64;
@@ -578,11 +580,14 @@ impl Render for WheelView {
 
         let center = theme::WINDOW_SIZE / 2.0;
         if let Some(glass) = &self.glass {
-            let disc = theme::DISC_RADIUS as f64 * scale as f64;
+            // resize: glass disc scales with the open animation; fade: fixed
+            // full-size rect, alpha only (gpui content still scales)
+            let glass_scale = if self.glass_fade { 1.0 } else { scale };
+            let disc = theme::DISC_RADIUS as f64 * glass_scale as f64;
             glass.set_frame(
                 woi_mac::ScreenRect {
-                    x: (center - theme::DISC_RADIUS * scale) as f64,
-                    y: (center - theme::DISC_RADIUS * scale) as f64,
+                    x: (center - theme::DISC_RADIUS * glass_scale) as f64,
+                    y: (center - theme::DISC_RADIUS * glass_scale) as f64,
                     width: 2.0 * disc,
                     height: 2.0 * disc,
                 },

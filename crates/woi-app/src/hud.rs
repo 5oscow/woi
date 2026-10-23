@@ -22,6 +22,7 @@ pub struct HudView {
     opened_at: Instant,
     closing_at: Option<Instant>,
     pub glass: Option<Rc<woi_mac::GlassBackdrop>>,
+    glass_fade: bool,
     pub effect_sink: Option<Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
 }
 
@@ -32,6 +33,7 @@ impl HudView {
             opened_at: Instant::now(),
             closing_at: None,
             glass: None,
+            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() == Ok("fade"),
             effect_sink: None,
         }
     }
@@ -223,6 +225,7 @@ impl Render for HudView {
             window.request_animation_frame();
         }
         if let Some(glass) = &self.glass {
+            let rise = if self.glass_fade { 0.0 } else { rise };
             glass.set_frame(
                 woi_mac::ScreenRect {
                     x: ((HUD_WIDTH - PILL_WIDTH) / 2.0) as f64,

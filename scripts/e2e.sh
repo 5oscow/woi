@@ -40,7 +40,7 @@ open("'$fixture'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">I
     : > "$MARK"
     grep -c "" "$LOG" 2>/dev/null > "$MARK.prev" || echo 0 > "$MARK.prev"
     FRONT_BEFORE=$(lsappinfo front 2>/dev/null | head -1 | sed 's/.*"//;s/".*//')
-    WOI_EXIT_AFTER_SECS=25 "$WOI" >>"$LOG" 2>&1 &
+    env WOI_EXIT_AFTER_SECS=25 ${WOI_GLASS_MODE:+WOI_GLASS_MODE="$WOI_GLASS_MODE"} "$WOI" >>"$WORK/woi-stdout.log" 2>&1 &
     local woi_pid=$!
     sleep 2
     "$BIN" "$fixture" "$@" > "$WORK/harness.out" 2>&1 &
