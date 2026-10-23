@@ -408,7 +408,7 @@ fn poll_loop(sender: async_channel::Sender<DragEvent>, shared: Arc<(Mutex<Shared
             }
         }
         std::thread::sleep(if tracker.is_armed() {
-            Duration::from_millis(8)
+            Duration::from_millis(4)
         } else {
             Duration::from_millis(33)
         });

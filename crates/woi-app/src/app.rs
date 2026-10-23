@@ -121,6 +121,7 @@ struct Shell {
     // kept only for its Drop (removes the item when the app exits)
     #[allow(dead_code)]
     status_item: Option<woi_mac::StatusItem>,
+    mod_detect_at: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
 }
 
 enum AppMessage {
@@ -230,6 +231,7 @@ fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
             );
         }
         Input::ModifierPressed { modifier, .. } => {
+            shell.mod_detect_at.set(Some(std::time::Instant::now()));
             log::info!("modifier pressed: {modifier:?}");
         }
         Input::Dropped { paths, offset } => {
@@ -260,6 +262,18 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
     for effect in effects {
         match effect {
             Effect::ShowWheel { kind, cursor } => {
+                let detect_ms = shell
+                    .mod_detect_at
+                    .take()
+                    .map(|at| at.elapsed().as_millis());
+                shell
+                    .wheel
+                    .update(cx, |view, _w, cx| {
+                        view.perf_detect_ms = detect_ms;
+                        view.perf_open_at = Some(std::time::Instant::now());
+                        cx.notify();
+                    })
+                    .ok();
                 let actual = shell.wheel_panel.show_centered_at(cursor);
                 let slices = shell
                     .controller
@@ -647,6 +661,7 @@ pub fn run_resident() {
             engine,
             app_tx,
             status_item,
+            mod_detect_at: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
         let drag_tx = shell.app_tx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -774,6 +789,7 @@ pub fn debug_resident_show() {
             engine,
             app_tx,
             status_item: None,
+            mod_detect_at: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
         // feed a real drag started + modifier so the controller has a wheel
         let files = vec![std::env::temp_dir().join("woi-debug-show.png")];
@@ -856,6 +872,7 @@ pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
             engine,
             app_tx: app_tx.clone(),
             status_item: None,
+            mod_detect_at: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
         let shell_for_loop = Rc::clone(&shell);
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1095,6 +1112,7 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
             engine: engine.clone(),
             app_tx,
             status_item: None,
+            mod_detect_at: std::rc::Rc::new(std::cell::Cell::new(None)),
         });
         let shell_for_loop = Rc::clone(&shell);
         cx.spawn({

@@ -147,6 +147,18 @@ pub struct WheelView {
     #[allow(clippy::type_complexity)]
     pub glass: Option<std::rc::Rc<woi_mac::GlassBackdrop>>,
     pub effect_sink: Option<std::rc::Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
+    pub perf_detect_ms: Option<u128>,
+    pub perf_open_at: Option<std::time::Instant>,
+    perf_frame_at: Option<std::time::Instant>,
+    perf_frame_n: u32,
+    perf_frame_mean_ms: f64,
+    perf_frame_max_ms: u128,
+    perf_first_frame_logged: bool,
+    last_first_frame_ms: u128,
+    hover_pending: Option<std::time::Instant>,
+    perf_hover_n: u32,
+    perf_hover_mean_ms: f64,
+    perf_hover_max_ms: u128,
     #[allow(clippy::type_complexity)]
     pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
     pub demo_mode: bool,
@@ -163,6 +175,18 @@ impl WheelView {
             last_frame: Instant::now(),
             glass: None,
             effect_sink: None,
+            perf_detect_ms: None,
+            perf_open_at: None,
+            perf_frame_at: None,
+            perf_frame_n: 0,
+            perf_frame_mean_ms: 0.0,
+            perf_frame_max_ms: 0,
+            perf_first_frame_logged: false,
+            last_first_frame_ms: 0,
+            hover_pending: None,
+            perf_hover_n: 0,
+            perf_hover_mean_ms: 0.0,
+            perf_hover_max_ms: 0,
             demo_quit: None,
             demo_mode: false,
         }
@@ -185,6 +209,18 @@ impl WheelView {
     pub fn begin_close(&mut self) {
         if self.closing_at.is_none() {
             self.closing_at = Some(Instant::now());
+            if self.perf_frame_n > 0 {
+                log::info!(
+                    "wheel open perf: detect->show={}ms show->frame={}ms frames={} mean={:.1}ms max={}ms hover_mean={:.1}ms hover_max={}ms",
+                    self.perf_detect_ms.unwrap_or(0),
+                    self.last_first_frame_ms,
+                    self.perf_frame_n,
+                    self.perf_frame_mean_ms,
+                    self.perf_frame_max_ms,
+                    self.perf_hover_mean_ms,
+                    self.perf_hover_max_ms,
+                );
+            }
         }
     }
 
@@ -237,6 +273,7 @@ impl WheelView {
             event.event.position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
             event.event.position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
         );
+        self.hover_pending = Some(std::time::Instant::now());
         self.dispatch(crate::controller::Input::PointerMoved { offset }, cx);
     }
 
@@ -479,6 +516,36 @@ pub fn mid_angle(count: usize, index: usize) -> f32 {
 
 impl Render for WheelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // frame pacing stats (no allocations)
+        let now = std::time::Instant::now();
+        if let Some(open_at) = self.perf_open_at {
+            if !self.perf_first_frame_logged {
+                self.perf_first_frame_logged = true;
+                let show_to_frame = open_at.elapsed().as_millis();
+                self.last_first_frame_ms = show_to_frame;
+            }
+            if let Some(prev) = self.perf_frame_at {
+                let dt = prev.elapsed().as_millis();
+                if dt > 0 && dt < 2000 {
+                    self.perf_frame_n += 1;
+                    self.perf_frame_mean_ms +=
+                        (dt as f64 - self.perf_frame_mean_ms) / self.perf_frame_n as f64;
+                    if dt > self.perf_frame_max_ms {
+                        self.perf_frame_max_ms = dt;
+                    }
+                }
+            }
+            self.perf_frame_at = Some(now);
+        }
+        if let Some(hover_at) = self.hover_pending.take() {
+            let dt = hover_at.elapsed().as_millis();
+            self.perf_hover_n += 1;
+            self.perf_hover_mean_ms +=
+                (dt as f64 - self.perf_hover_mean_ms) / self.perf_hover_n as f64;
+            if dt > self.perf_hover_max_ms {
+                self.perf_hover_max_ms = dt;
+            }
+        }
         let (wheel, hover) = {
             let controller = self.controller.borrow();
             match controller.wheel() {
