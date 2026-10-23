@@ -38,7 +38,7 @@ pub fn cursor_screen_point(cx: &App) -> ScreenPoint {
 fn open_wheel_window(
     cx: &mut App,
     controller: Rc<RefCell<Controller>>,
-) -> Result<(gpui::WindowHandle<WheelView>, Panel), String> {
+) -> Result<(gpui::WindowHandle<WheelView>, Rc<Panel>), String> {
     let bounds = Bounds::centered_at(
         Point::new(px(200.), px(200.)),
         size(px(theme::WINDOW_SIZE), px(theme::WINDOW_SIZE)),
@@ -72,8 +72,15 @@ fn open_wheel_window(
         .ok()
         .flatten()
         .ok_or_else(|| "could not get NSView for panel".to_string())?;
-    panel.configure_overlay();
-    panel.park();
+    let panel = Rc::new(panel);
+    {
+        let panel = Rc::clone(&panel);
+        cx.spawn(async move |_cx: &mut AsyncApp| {
+            panel.configure_overlay();
+            panel.park();
+        })
+        .detach();
+    }
     Ok((handle, panel))
 }
 
@@ -85,6 +92,9 @@ struct Shell {
     hud_panel: Rc<Panel>,
     engine: std::sync::Arc<Engine>,
     app_tx: async_channel::Sender<AppMessage>,
+    // kept only for its Drop (removes the item when the app exits)
+    #[allow(dead_code)]
+    status_item: Option<woi_mac::StatusItem>,
 }
 
 enum AppMessage {
@@ -99,7 +109,7 @@ enum AppMessage {
 fn open_hud_window(
     cx: &mut App,
     controller: Rc<RefCell<Controller>>,
-) -> Result<(gpui::WindowHandle<HudView>, Panel), String> {
+) -> Result<(gpui::WindowHandle<HudView>, Rc<Panel>), String> {
     let bounds = Bounds::centered_at(
         Point::new(px(200.), px(200.)),
         size(px(HUD_WIDTH), px(HUD_HEIGHT)),
@@ -133,12 +143,50 @@ fn open_hud_window(
         .ok()
         .flatten()
         .ok_or_else(|| "could not get NSView for HUD panel".to_string())?;
-    panel.configure_overlay();
-    panel.park();
+    let panel = Rc::new(panel);
+    {
+        let panel = Rc::clone(&panel);
+        cx.spawn(async move |_cx: &mut AsyncApp| {
+            panel.configure_overlay();
+            panel.park();
+        })
+        .detach();
+    }
     Ok((handle, panel))
 }
 
 fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
+    match &input {
+        Input::DragStarted { files, .. } => {
+            let formats: Vec<_> = files
+                .iter()
+                .filter_map(|f| woi_core::detect(f).map(|f| f.label()))
+                .collect();
+            log::info!("drag started: {} file(s), formats={formats:?}", files.len());
+        }
+        Input::ModifierPressed { modifier, .. } => {
+            log::info!("modifier pressed: {modifier:?}");
+        }
+        Input::Dropped { paths, offset } => {
+            log::info!(
+                "drop: {} path(s) at ({:.0},{:.0})",
+                paths.len(),
+                offset.0,
+                offset.1
+            );
+        }
+        Input::JobFinished { job, result } => {
+            log::info!(
+                "job {job} finished: {}",
+                if result.is_ok() { "ok" } else { "failed" }
+            );
+        }
+        Input::ActionFinished(outcome) => {
+            log::info!("action outcome: {}", outcome_kind(outcome));
+        }
+        Input::DragEnded => log::info!("drag ended"),
+        _ => {}
+    }
     let effects = shell.controller.borrow_mut().update(input);
     execute_effects(shell, effects, cx);
 }
@@ -146,8 +194,15 @@ fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
 fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
     for effect in effects {
         match effect {
-            Effect::ShowWheel { cursor, .. } => {
-                let _ = shell.wheel_panel.show_centered_at(cursor);
+            Effect::ShowWheel { kind, cursor } => {
+                let actual = shell.wheel_panel.show_centered_at(cursor);
+                log::info!(
+                    "wheel shown ({kind:?}) at ({:.0},{:.0}) clamped ({:.0},{:.0})",
+                    cursor.x,
+                    cursor.y,
+                    actual.x,
+                    actual.y
+                );
                 if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
                     view.reopen();
                     cx.notify();
@@ -161,6 +216,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 }
             }
             Effect::HideWheel => {
+                log::info!("wheel hidden");
                 if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
                     view.begin_close();
                     cx.notify();
@@ -188,6 +244,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 .detach();
             }
             Effect::ShowHud { cursor } => {
+                log::info!("hud shown at ({:.0},{:.0})", cursor.x, cursor.y);
                 let centered = clamp_hud(cursor);
                 shell.hud_panel.show_moved(centered);
                 if let Err(error) = shell.hud.update(cx, |view, _window, cx| {
@@ -203,6 +260,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 }
             }
             Effect::HideHud => {
+                log::info!("hud hidden");
                 if let Err(error) = shell.hud.update(cx, |view, _window, cx| {
                     view.begin_close();
                     cx.notify();
@@ -245,6 +303,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 to,
                 first_job,
             } => {
+                log::info!("jobs started: {} file(s) -> {}", files.len(), to.label());
                 for (index, file) in files.into_iter().enumerate() {
                     let job = woi_core::Job {
                         input: file.clone(),
@@ -399,6 +458,37 @@ fn run_action(action: FileAction, files: Vec<PathBuf>, shell: &Rc<Shell>, cx: &m
     dispatch(shell, Input::ActionFinished(outcome), cx);
 }
 
+fn outcome_kind(outcome: &crate::controller::ActionOutcome) -> &'static str {
+    use crate::controller::ActionOutcome;
+    match outcome {
+        ActionOutcome::CopiedPaths(_) => "copied-paths",
+        ActionOutcome::Transferred { .. } => "transferred",
+        ActionOutcome::Failed(_) => "failed",
+        ActionOutcome::Silent => "silent",
+    }
+}
+
+fn install_status_item() -> Option<woi_mac::StatusItem> {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        log::warn!("status item skipped: not on main thread");
+        return None;
+    };
+    let item = woi_mac::StatusItem::install(mtm);
+    match item.frame() {
+        Some((x, y, width, height)) => {
+            log::info!(
+                "status item: installed frame=({x:.0},{y:.0},{width:.0},{height:.0}) image={}",
+                item.image_kind()
+            );
+            if width <= 0.0 {
+                log::warn!("status item has zero width — likely not visible");
+            }
+        }
+        None => log::warn!("status item: installed but no button window frame"),
+    }
+    Some(item)
+}
+
 pub fn run_resident() {
     application().run(|cx: &mut App| {
         cx.set_activation_policy(ActivationPolicy::Accessory);
@@ -427,17 +517,17 @@ pub fn run_resident() {
                 return;
             }
         };
-        let _status_item =
-            woi_mac::StatusItem::install(objc2::MainThreadMarker::new().expect("main thread"));
+        let status_item = install_status_item();
         let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller,
             wheel,
             hud,
-            wheel_panel: Rc::new(wheel_panel),
-            hud_panel: Rc::new(hud_panel),
+            wheel_panel,
+            hud_panel,
             engine,
             app_tx,
+            status_item,
         });
         let drag_tx = shell.app_tx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -459,6 +549,18 @@ pub fn run_resident() {
         .detach();
         let shell_for_dispatch = Rc::clone(&shell);
         log::info!("woi ready (v{})", env!("CARGO_PKG_VERSION"));
+        if let Some(secs) = std::env::var("WOI_EXIT_AFTER_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(secs))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
         cx.spawn({
             async move |cx: &mut AsyncApp| {
                 loop {
@@ -621,17 +723,16 @@ pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
             cx.quit();
             return;
         };
-        let _status_item =
-            woi_mac::StatusItem::install(objc2::MainThreadMarker::new().expect("main thread"));
         let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
         let shell = Rc::new(Shell {
             controller: Rc::clone(&controller),
             wheel: handle,
             hud,
-            wheel_panel: Rc::new(wheel_panel),
-            hud_panel: Rc::new(hud_panel),
+            wheel_panel,
+            hud_panel,
             engine: engine.clone(),
             app_tx,
+            status_item: None,
         });
         let shell_for_loop = Rc::clone(&shell);
         cx.spawn({

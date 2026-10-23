@@ -108,7 +108,39 @@ pub fn self_check() {
             }
         }
         println!("screen_rects: {:?}", woi_mac::screen_rects());
-        cx.quit();
+        // status item check: install, wait 0.3s, print frame
+        let status_ok = std::rc::Rc::new(std::cell::Cell::new(false));
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let item = woi_mac::StatusItem::install(mtm);
+            let status_ok = std::rc::Rc::clone(&status_ok);
+            let ok_for_exit = ok.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                cx.update(|_cx| {
+                    match item.frame() {
+                        Some((x, y, width, height)) => {
+                            println!(
+                                "status item: installed={} frame=({x:.0},{y:.0},{width:.0},{height:.0}) image={}",
+                                item.is_installed(),
+                                item.image_kind()
+                            );
+                            status_ok.set(width > 0.0);
+                            if width <= 0.0 {
+                                println!("status item: WARN zero width");
+                            }
+                        }
+                        None => println!("status item: no button window frame"),
+                    }
+                    ok_for_exit.set(ok_for_exit.get() && status_ok.get());
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        } else {
+            cx.quit();
+        }
     });
     std::process::exit(if ok.get() { 0 } else { 1 });
 }

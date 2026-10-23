@@ -143,7 +143,8 @@ pub fn choose_folder(
 
 /// Menu-bar status item; hold the returned value for the process lifetime.
 pub struct StatusItem {
-    _item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
+    item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
+    image_kind: &'static str,
 }
 
 impl StatusItem {
@@ -151,6 +152,7 @@ impl StatusItem {
     pub fn install(mtm: MainThreadMarker) -> StatusItem {
         use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength};
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let mut installed_kind = Some("title");
         if let Some(button) = item.button(mtm) {
             let symbol = NSString::from_str("circle.hexagongrid.fill");
             let fallback = NSString::from_str("square.on.square");
@@ -165,12 +167,19 @@ impl StatusItem {
                     Some(&description),
                 )
             });
-            if let Some(image) = image {
+            let image_kind = if let Some(image) = image {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
+                if symbol.to_string().contains("hexagongrid") {
+                    "circle.hexagongrid.fill"
+                } else {
+                    "square.on.square"
+                }
             } else {
                 button.setTitle(&NSString::from_str("woi"));
-            }
+                "title"
+            };
+            installed_kind = Some(image_kind);
         }
         let menu = NSMenu::new(mtm);
         let version = NSString::from_str(concat!("woi ", env!("CARGO_PKG_VERSION")));
@@ -185,7 +194,34 @@ impl StatusItem {
         unsafe { quit.setAction(Some(objc2::sel!(terminate:))) };
         menu.addItem(&quit);
         item.setMenu(Some(&menu));
-        StatusItem { _item: item }
+        StatusItem {
+            item,
+            image_kind: installed_kind.unwrap_or("title"),
+        }
+    }
+
+    /// Whether the item is still inserted in the status bar.
+    pub fn is_installed(&self) -> bool {
+        self.item.isVisible()
+    }
+
+    /// The button window's frame in screen coordinates (x, y, w, h).
+    pub fn frame(&self) -> Option<(f64, f64, f64, f64)> {
+        let button = self.item.button(objc2::MainThreadMarker::new()?)?;
+        let window = button.window()?;
+        let frame = window.frame();
+        Some((
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ))
+    }
+
+    /// Which image/title fallback was applied ("circle.hexagongrid.fill",
+    /// "square.on.square", or "title").
+    pub fn image_kind(&self) -> &'static str {
+        self.image_kind
     }
 }
 
