@@ -176,7 +176,7 @@ impl WheelView {
             last_frame: Instant::now(),
             glass: None,
             effect_sink: None,
-            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() == Ok("fade"),
+            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() != Ok("resize"),
             perf_detect_ms: None,
             perf_open_at: None,
             perf_frame_at: None,

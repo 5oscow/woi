@@ -101,7 +101,9 @@ fn open_wheel_window(
                         modifier: woi_mac::Modifier::Shift,
                         cursor: woi_mac::ScreenPoint { x: 0.0, y: 0.0 },
                     });
-                    handle.update(cx, |_view, _w, cx| cx.notify());
+                    if let Err(error) = handle.update(cx, |_view, _w, cx| cx.notify()) {
+                        log::debug!("warm-up notify failed: {error}");
+                    }
                 });
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
@@ -113,7 +115,9 @@ fn open_wheel_window(
                             modifier: woi_mac::Modifier::Control,
                             cursor: woi_mac::ScreenPoint { x: 0.0, y: 0.0 },
                         });
-                    handle.update(cx, |_view, _w, cx| cx.notify());
+                    if let Err(error) = handle.update(cx, |_view, _w, cx| cx.notify()) {
+                        log::debug!("warm-up notify failed: {error}");
+                    }
                 });
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
@@ -122,7 +126,9 @@ fn open_wheel_window(
                     controller
                         .borrow_mut()
                         .update(crate::controller::Input::DragEnded);
-                    handle.update(cx, |_view, _w, cx| cx.notify());
+                    if let Err(error) = handle.update(cx, |_view, _w, cx| cx.notify()) {
+                        log::debug!("warm-up notify failed: {error}");
+                    }
                 });
                 log::info!("warm-up done in {}ms", t0.elapsed().as_millis());
                 let glass = woi_mac::GlassBackdrop::install(

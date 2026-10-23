@@ -33,7 +33,7 @@ impl HudView {
             opened_at: Instant::now(),
             closing_at: None,
             glass: None,
-            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() == Ok("fade"),
+            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() != Ok("resize"),
             effect_sink: None,
         }
     }

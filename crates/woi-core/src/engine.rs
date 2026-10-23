@@ -102,7 +102,7 @@ impl Engine {
         let mut outputs: Vec<Format> = curated(input)
             .iter()
             .copied()
-            .filter(|to| self.can_convert(input, *to))
+            .filter(|to| *to != input && self.can_convert(input, *to))
             .collect();
         for to in Format::ALL {
             if to != input && !outputs.contains(&to) && self.can_convert(input, to) {
@@ -404,6 +404,17 @@ mod tests {
             b"data"
         );
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
+    }
+
+    #[test]
+    fn outputs_never_include_the_input_format() {
+        let engine = Engine::new();
+        for format in Format::ALL {
+            assert!(
+                !engine.outputs_for(format).contains(&format),
+                "{format:?} offers itself"
+            );
+        }
     }
 
     #[test]
