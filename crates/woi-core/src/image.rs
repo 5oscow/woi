@@ -58,7 +58,7 @@ fn uti_to_format(uti: &str) -> Option<Format> {
     })
 }
 
-fn format_uti(format: Format) -> &'static str {
+pub(crate) fn format_uti(format: Format) -> &'static str {
     match format {
         Format::Jpeg => "public.jpeg",
         Format::Png => "public.png",
@@ -91,7 +91,7 @@ fn probe(destination: bool) -> HashSet<Format> {
     formats
 }
 
-fn cf_url(path: &Path) -> Result<CFRetained<CFURL>, Error> {
+pub(crate) fn cf_url(path: &Path) -> Result<CFRetained<CFURL>, Error> {
     let string = CFString::from_str(
         path.to_str()
             .ok_or_else(|| Error::Backend("non-UTF-8 path".into()))?,
@@ -145,7 +145,7 @@ fn destination_options(to: Format) -> Option<Options> {
     any.then_some(dict)
 }
 
-fn srgb() -> Option<CFRetained<CGColorSpace>> {
+pub(crate) fn srgb() -> Option<CFRetained<CGColorSpace>> {
     unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }
 }
 
@@ -182,7 +182,7 @@ fn orientation(source: &CGImageSource) -> u8 {
     }
 }
 
-fn encode_with_destination(
+pub(crate) fn encode_with_destination(
     source: Option<&CGImageSource>,
     image: Option<&CGImage>,
     properties: Option<&CFDictionary>,
@@ -215,7 +215,7 @@ fn encode_with_destination(
 /// Open a CGImageSource, reject unreadable/truncated data (the provider data
 /// probe forces a real decode — ImageIO otherwise transcodes lazily), and
 /// return the source plus its first image.
-fn validated_source(
+pub(crate) fn validated_source(
     input: &Path,
 ) -> Result<(CFRetained<CGImageSource>, CFRetained<CGImage>), Error> {
     let url = cf_url(input)?;
@@ -249,7 +249,10 @@ fn validated_source(
 
 /// The raw first image, or an orientation-baked thumbnail of it when EXIF
 /// orientation requires a transform.
-fn oriented_image(source: &CGImageSource, image: &CGImage) -> Result<CFRetained<CGImage>, Error> {
+pub(crate) fn oriented_image(
+    source: &CGImageSource,
+    image: &CGImage,
+) -> Result<CFRetained<CGImage>, Error> {
     if orientation(source) <= 1 {
         return Ok(image.retain());
     }

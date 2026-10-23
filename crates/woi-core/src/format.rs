@@ -36,6 +36,8 @@ pub enum Format {
     Rar,
     Pdf,
     Docx,
+    Doc,
+    Odt,
     Pages,
     Md,
     Rtf,
@@ -67,7 +69,7 @@ pub enum Format {
 impl Format {
     /// Every declared format, in declaration order. Used by the engine to
     /// enumerate "any other supported" targets deterministically.
-    pub const ALL: [Format; 44] = [
+    pub const ALL: [Format; 46] = [
         Format::Jpeg,
         Format::Png,
         Format::Webp,
@@ -86,6 +88,8 @@ impl Format {
         Format::Rar,
         Format::Pdf,
         Format::Docx,
+        Format::Doc,
+        Format::Odt,
         Format::Pages,
         Format::Md,
         Format::Rtf,
@@ -125,7 +129,7 @@ impl Format {
             Pptx | Ppt => Category::Slides,
             Xlsx | Xls | Ods | Csv | Tsv => Category::Spreadsheet,
             Pdf => Category::Pdf,
-            Docx | Pages | Md | Rtf | Html | Txt => Category::Document,
+            Docx | Doc | Odt | Pages | Md | Rtf | Html | Txt => Category::Document,
             Mp3 | M4a | Wav | Flac | Ogg | Opus | Aiff | Wma => Category::Audio,
             Mp4 | Mov | Mkv | Webm | Avi | Wmv => Category::Video,
         }
@@ -153,6 +157,8 @@ impl Format {
             Rar => "rar",
             Pdf => "pdf",
             Docx => "docx",
+            Doc => "doc",
+            Odt => "odt",
             Pages => "pages",
             Md => "md",
             Rtf => "rtf",
@@ -204,6 +210,8 @@ impl Format {
             Rar => "RAR",
             Pdf => "PDF",
             Docx => "DOCX",
+            Doc => "DOC",
+            Odt => "ODT",
             Pages => "PAGES",
             Md => "MD",
             Rtf => "RTF",
@@ -255,6 +263,8 @@ impl Format {
             "rar" => Rar,
             "pdf" => Pdf,
             "docx" => Docx,
+            "doc" => Doc,
+            "odt" => Odt,
             "pages" => Pages,
             "md" | "markdown" => Md,
             "rtf" => Rtf,

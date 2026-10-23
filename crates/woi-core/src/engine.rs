@@ -64,6 +64,9 @@ impl Engine {
             Arc::new(crate::image::ImageIoBackend::new()),
             Arc::new(crate::subtitle::SubtitleBackend),
             Arc::new(crate::archive::ArchiveBackend),
+            Arc::new(crate::document::TextutilBackend::new()),
+            Arc::new(crate::document::MarkdownBackend::new()),
+            Arc::new(crate::pdf::PdfBackend),
         ])
     }
 
@@ -172,16 +175,13 @@ impl Engine {
         let result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
         match result {
             Ok(()) if cancel.load(Ordering::Relaxed) => {
-                if let Err(error) = std::fs::remove_file(&tmp) {
-                    log::warn!("could not remove temp file {}: {error}", tmp.display());
-                }
+                remove_path(&tmp);
                 Err(Error::Cancelled)
             }
+            Ok(()) if tmp.is_dir() => finalize_dir_output(&tmp, &job.input, &dir),
             Ok(()) => link_unique(&tmp, &job.input, job.to.extension(), &dir),
             Err(err) => {
-                if let Err(error) = std::fs::remove_file(&tmp) {
-                    log::warn!("could not remove temp file {}: {error}", tmp.display());
-                }
+                remove_path(&tmp);
                 Err(err)
             }
         }
@@ -234,6 +234,49 @@ impl Engine {
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         dir.join(format!(".{stem}.{ext}.{seq}.woi-part"))
     }
+}
+
+fn remove_path(path: &Path) {
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    if let Err(error) = result {
+        log::warn!("could not remove temp path {}: {error}", path.display());
+    }
+}
+
+/// A backend may leave a directory at the temp path (e.g. multi-page PDF
+/// renders). Finalize it as `<stem> pages`, `<stem> pages 2`, … with the same
+/// no-clobber semantics as files: reserve by `create_dir`, then rename over
+/// our own empty placeholder.
+fn finalize_dir_output(tmp: &Path, input: &Path, dir: &Path) -> Result<PathBuf, Error> {
+    let stem = output_stem(input);
+    for index in 0.. {
+        let name = if index == 0 {
+            format!("{stem} pages")
+        } else {
+            format!("{stem} pages {}", index + 1)
+        };
+        let candidate = dir.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                if let Err(err) = std::fs::rename(tmp, &candidate) {
+                    remove_path(&candidate);
+                    remove_path(tmp);
+                    return Err(Error::Io(err));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                remove_path(tmp);
+                return Err(Error::Io(err));
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// Atomically move `tmp` to a unique final name. `link`+`unlink` gives
@@ -412,6 +455,76 @@ mod tests {
         if let Progress::Done(path) = terminal(&events) {
             assert_eq!(std::fs::read(path).unwrap(), b"png-bytes");
         }
+    }
+
+    struct DirBackend;
+
+    impl Backend for DirBackend {
+        fn name(&self) -> &'static str {
+            "dir-test"
+        }
+
+        fn can_convert(&self, from: Format, to: Format) -> bool {
+            from == Format::Txt && to == Format::Png
+        }
+
+        fn convert(
+            &self,
+            _input: &Path,
+            _from: Format,
+            _to: Format,
+            output: &Path,
+            ctl: &Control,
+        ) -> Result<(), Error> {
+            if ctl.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            std::fs::create_dir(output).map_err(Error::Io)?;
+            std::fs::write(output.join("page 1.png"), b"x").map_err(Error::Io)
+        }
+    }
+
+    #[test]
+    fn directory_output_finalizes_with_pages_suffix_and_no_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("doc.txt");
+        std::fs::write(&input, b"hi").unwrap();
+        let engine = Engine::with_backends(vec![Arc::new(DirBackend)]);
+        let first = engine.spawn(Job {
+            input: input.clone(),
+            to: Format::Png,
+            output_dir: None,
+        });
+        let first_events = collect(&first);
+        let second = engine.spawn(Job {
+            input,
+            to: Format::Png,
+            output_dir: None,
+        });
+        let second_events = collect(&second);
+        let Progress::Done(first_path) = terminal(&first_events) else {
+            panic!("expected Done");
+        };
+        let Progress::Done(second_path) = terminal(&second_events) else {
+            panic!("expected Done");
+        };
+        assert_eq!(
+            first_path.file_name().unwrap().to_string_lossy(),
+            "doc pages"
+        );
+        assert_eq!(
+            second_path.file_name().unwrap().to_string_lossy(),
+            "doc pages 2"
+        );
+        assert!(first_path.join("page 1.png").is_file());
+        assert!(second_path.join("page 1.png").is_file());
+        // no .woi-part leftovers (files or dirs)
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("woi-part"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     struct SpinBackend;

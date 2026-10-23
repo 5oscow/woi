@@ -15,7 +15,9 @@ pub trait Backend: Send + Sync + 'static {
     ///
     /// Implementations must check `ctl.is_cancelled()` periodically, report
     /// progress with `ctl.report`, and leave `output` absent or partial on
-    /// error (the engine deletes it).
+    /// error (the engine deletes it). A backend may leave a DIRECTORY at
+    /// `output` (e.g. one file per page); the engine then finalizes it as
+    /// `<stem> pages`, `<stem> pages 2`, … in the destination directory.
     fn convert(
         &self,
         input: &Path,

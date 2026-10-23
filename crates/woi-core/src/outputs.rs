@@ -6,12 +6,12 @@ use crate::format::Format;
 pub(crate) fn curated(input: Format) -> &'static [Format] {
     use Format::*;
     match input {
-        Jpeg => &[Png, Webp, Heic, Tiff, Avif, Bmp],
-        Png => &[Jpeg, Webp, Heic, Tiff, Avif, Bmp],
-        Heic => &[Jpeg, Png, Webp, Tiff, Avif, Bmp],
-        Webp => &[Png, Jpeg, Heic, Tiff, Avif, Bmp],
-        Tiff | Avif | Bmp => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp],
-        Gif => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp],
+        Jpeg => &[Png, Webp, Heic, Tiff, Avif, Bmp, Pdf],
+        Png => &[Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
+        Heic => &[Jpeg, Png, Webp, Tiff, Avif, Bmp, Pdf],
+        Webp => &[Png, Jpeg, Heic, Tiff, Avif, Bmp, Pdf],
+        Tiff | Avif | Bmp => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
+        Gif => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
         Svg => &[Png, Jpeg, Webp, Heic, Tiff, Avif],
         Srt => &[Vtt, Txt],
         Vtt => &[Srt, Txt],
@@ -19,6 +19,14 @@ pub(crate) fn curated(input: Format) -> &'static [Format] {
         Tar => &[Zip, TarGz],
         TarGz => &[Zip, Tar],
         Rar => &[Zip, TarGz, Tar],
+        Md => &[Html, Docx, Txt, Rtf],
+        Docx => &[Rtf, Txt, Html, Odt, Doc],
+        Rtf => &[Docx, Txt, Html, Odt, Doc],
+        Txt => &[Docx, Rtf, Html, Md],
+        Html => &[Docx, Txt, Rtf, Odt],
+        Doc => &[Docx, Rtf, Txt, Html, Odt],
+        Odt => &[Docx, Rtf, Txt, Html, Doc],
+        Pdf => &[Png, Jpeg, Txt],
         _ => &[],
     }
 }
@@ -56,7 +64,7 @@ mod tests {
     fn unsupported_inputs_get_nothing() {
         let engine = Engine::new();
         assert!(engine.outputs_for(Format::Mp4).is_empty());
-        assert!(engine.outputs_for(Format::Docx).is_empty());
+        assert!(engine.outputs_for(Format::Pages).is_empty());
     }
 
     #[test]
