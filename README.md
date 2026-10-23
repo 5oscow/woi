@@ -3,6 +3,8 @@
 
 # woi
 
+Project state, architecture, lessons and roadmap: see [HANDOFF.md](HANDOFF.md).
+
 macOS-only (Apple Silicon, macOS 13+) drag-and-drop radial wheel utility, built
 in Rust on [GPUI](https://github.com/zed-industries/zed) (pinned git revision,
 see `crates/woi-app/Cargo.toml`).
