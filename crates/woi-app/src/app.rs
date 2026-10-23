@@ -40,6 +40,7 @@ fn open_wheel_window(
     controller: Rc<RefCell<Controller>>,
     sink: Rc<dyn Fn(Vec<crate::controller::Effect>)>,
 ) -> Result<(gpui::WindowHandle<WheelView>, Rc<Panel>), String> {
+    let warm_controller = Rc::clone(&controller);
     let bounds = Bounds::centered_at(
         Point::new(px(200.), px(200.)),
         size(px(theme::WINDOW_SIZE), px(theme::WINDOW_SIZE)),
@@ -83,27 +84,66 @@ fn open_wheel_window(
     let panel = Rc::new(panel);
     {
         let panel = Rc::clone(&panel);
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            panel.configure_overlay();
-            panel.park();
-            let glass = woi_mac::GlassBackdrop::install(
-                &panel,
-                woi_mac::ScreenRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: theme::WINDOW_SIZE as f64,
-                    height: theme::WINDOW_SIZE as f64,
-                },
-                theme::DISC_RADIUS as f64,
-            );
-            cx.update(|cx| {
-                if let Err(error) = handle.update(cx, |view, _w, cx| {
-                    view.glass = glass.map(std::rc::Rc::new);
-                    cx.notify();
-                }) {
-                    log::debug!("wheel glass attach failed: {error}");
-                }
-            });
+        cx.spawn({
+            let controller = Rc::clone(&warm_controller);
+            async move |cx: &mut AsyncApp| {
+                panel.configure_overlay();
+                panel.park();
+                let t0 = std::time::Instant::now();
+                // warm the renderer with real wheel content while parked (alpha 0)
+                cx.update(|cx| {
+                    let mut c = controller.borrow_mut();
+                    c.update(crate::controller::Input::DragStarted {
+                        files: vec![std::path::PathBuf::from("/tmp/woi-warm.png")],
+                        cursor: woi_mac::ScreenPoint { x: 0.0, y: 0.0 },
+                    });
+                    c.update(crate::controller::Input::ModifierPressed {
+                        modifier: woi_mac::Modifier::Shift,
+                        cursor: woi_mac::ScreenPoint { x: 0.0, y: 0.0 },
+                    });
+                    handle.update(cx, |_view, _w, cx| cx.notify());
+                });
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                cx.update(|cx| {
+                    controller
+                        .borrow_mut()
+                        .update(crate::controller::Input::ModifierPressed {
+                            modifier: woi_mac::Modifier::Control,
+                            cursor: woi_mac::ScreenPoint { x: 0.0, y: 0.0 },
+                        });
+                    handle.update(cx, |_view, _w, cx| cx.notify());
+                });
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                cx.update(|cx| {
+                    controller
+                        .borrow_mut()
+                        .update(crate::controller::Input::DragEnded);
+                    handle.update(cx, |_view, _w, cx| cx.notify());
+                });
+                log::info!("warm-up done in {}ms", t0.elapsed().as_millis());
+                let glass = woi_mac::GlassBackdrop::install(
+                    &panel,
+                    woi_mac::ScreenRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: theme::WINDOW_SIZE as f64,
+                        height: theme::WINDOW_SIZE as f64,
+                    },
+                    theme::DISC_RADIUS as f64,
+                );
+                cx.update(|cx| {
+                    if let Err(error) = handle.update(cx, |view, _w, cx| {
+                        view.glass = glass.map(std::rc::Rc::new);
+                        cx.notify();
+                    }) {
+                        log::debug!("wheel glass attach failed: {error}");
+                    }
+                });
+            }
         })
         .detach();
     }

@@ -138,7 +138,7 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 pub struct WheelView {
-    controller: Rc<RefCell<Controller>>,
+    pub controller: Rc<RefCell<Controller>>,
     opened_at: Instant,
     closing_at: Option<Instant>,
     hover_grow: f32,
@@ -150,11 +150,11 @@ pub struct WheelView {
     pub glass_fade: bool,
     pub perf_detect_ms: Option<u128>,
     pub perf_open_at: Option<std::time::Instant>,
-    perf_frame_at: Option<std::time::Instant>,
-    perf_frame_n: u32,
-    perf_frame_mean_ms: f64,
-    perf_frame_max_ms: u128,
-    perf_first_frame_logged: bool,
+    pub perf_frame_at: Option<std::time::Instant>,
+    pub perf_frame_n: u32,
+    pub perf_frame_mean_ms: f64,
+    pub perf_frame_max_ms: u128,
+    pub perf_first_frame_logged: bool,
     last_first_frame_ms: u128,
     hover_pending: Option<std::time::Instant>,
     perf_hover_n: u32,

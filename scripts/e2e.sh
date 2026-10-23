@@ -55,6 +55,27 @@ open("'$fixture'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">I
 
 scenario="$1"
 case "$scenario" in
+    latency)
+        echo "=== scenario: latency (5 sequential opens, one process) ==="
+        f="$WORK/drop-test.png"
+        rm -f "$WORK"/*.jpg "$WORK"/*.png
+        python3 -c 'import zlib,struct
+def chunk(t,d):
+    return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+row=b"\x00"+b"".join(bytes((x%3*80,60,90)) for x in range(30))
+open("'$f'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",30,30,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(row*30))+chunk(b"IEND",b""))'
+        grep -c "" "$LOG" 2>/dev/null > "$MARK.prev" || echo 0 > "$MARK.prev"
+        env WOI_EXIT_AFTER_SECS=60 ${WOI_GLASS_MODE:+WOI_GLASS_MODE="$WOI_GLASS_MODE"} "$WOI" >>"$WORK/woi-stdout.log" 2>&1 &
+        woi_pid=$!
+        sleep 2
+        for r in 1 2 3 4 5; do
+            "$BIN" "$f" --mod shift --cancel hub > "$WORK/harness.out" 2>&1 || true
+            sleep 1.2
+        done
+        kill $woi_pid 2>/dev/null || true
+        tail -n +$(( $(cat "$MARK.prev") + 1 )) "$LOG" > "$MARK.new"
+        grep "wheel open perf" "$MARK.new" | nl -v1
+        ;;
     convert-png|all)
         run_scenario convert --mod shift --slice 0 --slices 6
         assert_log "drop received: slice=0"
