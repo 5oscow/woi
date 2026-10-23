@@ -503,6 +503,8 @@ impl Panel {
             });
         let center = clamp_to_screen(desired_center, size, screen);
         let primary_height = primary_screen_height();
+        self.window.setAlphaValue(1.0);
+        self.window.setIgnoresMouseEvents(false);
         self.window.setFrameOrigin(NSPoint::new(
             center.x - size.0 / 2.0,
             primary_height - center.y - size.1 / 2.0,
@@ -544,6 +546,12 @@ impl Panel {
 
     pub fn is_visible(&self) -> bool {
         self.window.isVisible()
+    }
+
+    /// True when the panel is actually shown to the user (alpha > 0.5 and
+    /// not click-through) — the park state has alpha 0 + ignoresMouseEvents.
+    pub fn is_shown(&self) -> bool {
+        self.window.alphaValue() > 0.5 && !self.window.ignoresMouseEvents()
     }
 
     pub fn level(&self) -> isize {

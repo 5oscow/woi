@@ -162,7 +162,19 @@ fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
                 .iter()
                 .filter_map(|f| woi_core::detect(f).map(|f| f.label()))
                 .collect();
-            log::info!("drag started: {} file(s), formats={formats:?}", files.len());
+            let unknown_ext: Vec<String> = files
+                .iter()
+                .filter(|f| woi_core::detect(f).is_none() && !f.is_dir())
+                .filter_map(|f| {
+                    f.extension()
+                        .map(|ext| ext.to_string_lossy().to_lowercase())
+                })
+                .collect();
+            let dirs = files.iter().filter(|f| f.is_dir()).count();
+            log::info!(
+                "drag started: {} file(s), formats={formats:?} unknown_ext={unknown_ext:?} dirs={dirs}",
+                files.len()
+            );
         }
         Input::ModifierPressed { modifier, .. } => {
             log::info!("modifier pressed: {modifier:?}");
@@ -196,8 +208,14 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
         match effect {
             Effect::ShowWheel { kind, cursor } => {
                 let actual = shell.wheel_panel.show_centered_at(cursor);
+                let slices = shell
+                    .controller
+                    .borrow()
+                    .wheel()
+                    .map(|w| w.slices.len())
+                    .unwrap_or(0);
                 log::info!(
-                    "wheel shown ({kind:?}) at ({:.0},{:.0}) clamped ({:.0},{:.0})",
+                    "wheel shown ({kind:?}) slices={slices} at ({:.0},{:.0}) clamped ({:.0},{:.0})",
                     cursor.x,
                     cursor.y,
                     actual.x,
@@ -612,6 +630,76 @@ pub fn run_resident() {
                         }
                     }
                 }
+            }
+        })
+        .detach();
+    });
+}
+
+pub fn debug_resident_show() {
+    application().run(move |cx: &mut App| {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let engine = Engine::new();
+        let outputs = {
+            let engine = engine.clone();
+            move |format: Format| engine.outputs_for(format)
+        };
+        let controller = Rc::new(RefCell::new(Controller::new(std::sync::Arc::new(outputs))));
+        let Ok((wheel, wheel_panel)) = open_wheel_window(cx, Rc::clone(&controller)) else {
+            log::error!("wheel window failed");
+            cx.quit();
+            return;
+        };
+        let Ok((hud, hud_panel)) = open_hud_window(cx, Rc::clone(&controller)) else {
+            log::error!("hud window failed");
+            cx.quit();
+            return;
+        };
+        let (app_tx, _app_rx) = async_channel::unbounded::<AppMessage>();
+        let shell = Rc::new(Shell {
+            controller: Rc::clone(&controller),
+            wheel,
+            hud,
+            wheel_panel,
+            hud_panel,
+            engine,
+            app_tx,
+            status_item: None,
+        });
+        // feed a real drag started + modifier so the controller has a wheel
+        let files = vec![std::env::temp_dir().join("woi-debug-show.png")];
+        std::fs::write(&files[0], b"x").ok();
+        // schedule show -> hide via the real effect path
+        cx.spawn({
+            let shell = Rc::clone(&shell);
+            async move |cx: &mut AsyncApp| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let cursor = cx.update(|cx| cursor_screen_point(cx));
+                dispatch(&shell, Input::DragStarted { files, cursor }, cx);
+                dispatch(
+                    &shell,
+                    Input::ModifierPressed {
+                        modifier: woi_mac::Modifier::Shift,
+                        cursor,
+                    },
+                    cx,
+                );
+                execute_effects(
+                    &shell,
+                    vec![Effect::ShowWheel {
+                        kind: WheelKind::Convert,
+                        cursor,
+                    }],
+                    cx,
+                );
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                execute_effects(&shell, vec![Effect::HideWheel], cx);
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();

@@ -75,6 +75,7 @@ pub fn self_check() {
             },
             |_window, cx| cx.new(PanelView::new),
         );
+        let panel_for_check = std::rc::Rc::new(std::cell::RefCell::new(None::<Panel>));
         match handle {
             Ok(handle) => {
                 let result = handle.update(cx, |_view, window, _cx| {
@@ -95,6 +96,7 @@ pub fn self_check() {
                             panel.collection_behavior(),
                             panel.is_visible()
                         );
+                        *panel_for_check.borrow_mut() = Some(panel);
                     }
                     None => {
                         ok.set(false);
@@ -106,6 +108,22 @@ pub fn self_check() {
                 ok.set(false);
                 println!("hidden window FAILED: {error}");
             }
+        }
+        // park -> show -> is_shown -> hide regression check (real sequence)
+        if let Some(panel) = panel_for_check.borrow().as_ref() {
+            panel.park();
+            let parked = !panel.is_shown();
+            panel.show_centered_at(ScreenPoint { x: 400.0, y: 400.0 });
+            let shown = panel.is_shown();
+            panel.hide_moved();
+            let hidden = !panel.is_shown();
+            println!(
+                "park/show/hide: parked={parked} shown={shown} hidden={hidden}"
+            );
+            ok.set(ok.get() && parked && shown && hidden);
+        } else {
+            println!("park/show/hide: no panel");
+            ok.set(false);
         }
         println!("screen_rects: {:?}", woi_mac::screen_rects());
         // status item check: install, wait 0.3s, print frame

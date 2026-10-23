@@ -91,6 +91,7 @@ fn main() {
             });
             snapshot::run(&dir);
         }
+        Some("--debug-resident-show") => app::debug_resident_show(),
         Some("--demo-hud") => {
             app::run_demo_hud(args.get(1).map(String::as_str).unwrap_or("success"));
         }
