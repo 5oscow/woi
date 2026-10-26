@@ -4,16 +4,17 @@ use std::path::Path;
 use std::ptr::NonNull;
 
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
-    CFURL, CFURLPathStyle, CGPoint, CGRect, CGSize, Type,
+    CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
+    CFURLPathStyle, CGPoint, CGRect, CGSize, Type,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace, CGContext,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext,
     CGDataProvider, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB, kCGColorWhite,
 };
 use objc2_image_io::{
     CGImageDestination, CGImageSource, CGImageSourceStatus, kCGImageDestinationBackgroundColor,
     kCGImageDestinationLossyCompressionQuality, kCGImagePropertyOrientation,
+    kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFOrientation,
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
     kCGImageSourceThumbnailMaxPixelSize,
 };
@@ -21,8 +22,9 @@ use objc2_image_io::{
 use crate::backend::{Backend, Control, Error};
 use crate::format::Format;
 
-/// macOS ImageIO image pipeline: hardware-accelerated decode/encode, plus a
-/// WebP bridge (image/webp crates) and SVG rasterization (resvg).
+/// macOS ImageIO image pipeline: hardware-accelerated decode/encode (WebP,
+/// RAW, PSD and JPEG XL decode included), libwebp for WebP output, and
+/// AppKit's native SVG renderer.
 pub(crate) struct ImageIoBackend {
     decodes: HashSet<Format>,
     encodes: HashSet<Format>,
@@ -32,9 +34,10 @@ impl ImageIoBackend {
     pub(crate) fn new() -> Self {
         let mut decodes = probe(false);
         let mut encodes = probe(true);
-        decodes.insert(Format::Webp);
         decodes.insert(Format::Svg);
-        encodes.remove(&Format::Gif); // GIF encode exists on macOS but is not a woi target
+        // GIF/PSD encode exist on macOS but are not useful still-image targets
+        encodes.remove(&Format::Gif);
+        encodes.remove(&Format::Psd);
         encodes.insert(Format::Webp);
         ImageIoBackend { decodes, encodes }
     }
@@ -54,6 +57,11 @@ fn uti_to_format(uti: &str) -> Option<Format> {
         "public.avif" => Format::Avif,
         "com.microsoft.bmp" => Format::Bmp,
         "com.compuserve.gif" => Format::Gif,
+        "org.webmproject.webp" => Format::Webp,
+        "com.microsoft.ico" => Format::Ico,
+        "com.adobe.photoshop-image" => Format::Psd,
+        "public.jpeg-xl" => Format::Jxl,
+        raw if raw.ends_with("raw-image") => Format::Raw,
         _ => return None,
     })
 }
@@ -66,6 +74,7 @@ pub(crate) fn format_uti(format: Format) -> &'static str {
         Format::Tiff => "public.tiff",
         Format::Avif => "public.avif",
         Format::Bmp => "com.microsoft.bmp",
+        Format::Ico => "com.microsoft.ico",
         _ => unreachable!("not an ImageIO output format"),
     }
 }
@@ -115,13 +124,13 @@ fn immutable(options: &Options) -> &CFDictionary {
     unsafe { &*(&**options as *const CFMutableDictionary<CFString, CFType> as *const CFDictionary) }
 }
 
-fn destination_options(to: Format) -> Option<Options> {
+fn destination_options(to: Format, quality: Option<f32>) -> Option<Options> {
     let dict = CFMutableDictionary::<CFString, CFType>::with_capacity(2);
     let mut any = false;
     let quality = match to {
-        Format::Jpeg => Some(0.9),
-        Format::Heic => Some(0.85),
-        Format::Avif => Some(0.7),
+        Format::Jpeg => Some(quality.unwrap_or(0.9)),
+        Format::Heic => Some(quality.unwrap_or(0.85)),
+        Format::Avif => Some(quality.unwrap_or(0.7)),
         _ => None,
     };
     if let Some(quality) = quality {
@@ -149,23 +158,39 @@ pub(crate) fn srgb() -> Option<CFRetained<CGColorSpace>> {
     unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }
 }
 
-/// Properties of the first image, minus orientation (which we bake into pixels).
-fn image_properties(
+/// Properties of the first image. With `upright`, orientation is reset to 1
+/// at the top level and in the TIFF dictionary (where JPEG/HEIC also carry
+/// it), because the pixels have already been rotated.
+pub(crate) fn image_properties(
     source: &CGImageSource,
-    strip_orientation: bool,
+    upright: bool,
 ) -> Option<CFRetained<CFDictionary>> {
     let properties = unsafe { source.properties_at_index(0, None) }?;
-    if !strip_orientation {
+    if !upright {
         return Some(properties);
     }
-    let mutable = unsafe { CFMutableDictionary::new_copy(None, 0, Some(&properties)) }?;
+    let key = |name: &CFString| name as *const CFString as *const c_void;
+    let one = CFNumber::new_i32(1);
+    let one = &*one as *const CFNumber as *const c_void;
     unsafe {
-        CFMutableDictionary::remove_value(
-            Some(&mutable),
-            kCGImagePropertyOrientation as *const CFString as *const c_void,
-        );
+        let mutable = CFMutableDictionary::new_copy(None, 0, Some(&properties))?;
+        CFMutableDictionary::set_value(Some(&mutable), key(kCGImagePropertyOrientation), one);
+        let tiff = properties.value(key(kCGImagePropertyTIFFDictionary));
+        if !tiff.is_null()
+            && let Some(tiff) =
+                CFMutableDictionary::new_copy(None, 0, Some(&*(tiff as *const CFDictionary)))
+        {
+            CFMutableDictionary::set_value(Some(&tiff), key(kCGImagePropertyTIFFOrientation), one);
+            CFMutableDictionary::set_value(
+                Some(&mutable),
+                key(kCGImagePropertyTIFFDictionary),
+                &*tiff as *const CFMutableDictionary as *const c_void,
+            );
+        }
+        Some(CFRetained::retain(
+            NonNull::from(&*mutable).cast::<CFDictionary>(),
+        ))
     }
-    Some(unsafe { CFRetained::retain(NonNull::from(&*mutable).cast::<CFDictionary>()) })
 }
 
 fn orientation(source: &CGImageSource) -> u8 {
@@ -189,9 +214,22 @@ pub(crate) fn encode_with_destination(
     to: Format,
     output: &Path,
 ) -> Result<(), Error> {
+    encode_with_quality(source, image, properties, to, output, None)
+}
+
+/// `encode_with_destination` with an explicit lossy quality (0–1) in place
+/// of the format's default.
+pub(crate) fn encode_with_quality(
+    source: Option<&CGImageSource>,
+    image: Option<&CGImage>,
+    properties: Option<&CFDictionary>,
+    to: Format,
+    output: &Path,
+    quality: Option<f32>,
+) -> Result<(), Error> {
     let url = cf_url(output)?;
     let uti = CFString::from_str(format_uti(to));
-    let options = destination_options(to);
+    let options = destination_options(to, quality);
     let destination = unsafe {
         CGImageDestination::with_url(&url, &uti, 1, options.as_ref().map(immutable))
             .ok_or_else(|| Error::Encode("CGImageDestinationCreate failed".into()))?
@@ -203,10 +241,7 @@ pub(crate) fn encode_with_destination(
             (None, None) => return Err(Error::Encode("nothing to write".into())),
         }
         if !destination.finalize() {
-            return Err(Error::Encode(format!(
-                "could not write {}",
-                output.display()
-            )));
+            return Err(Error::Encode(format!("could not write {}", to.label())));
         }
     }
     Ok(())
@@ -265,9 +300,18 @@ pub(crate) fn oriented_image(
     }
 }
 
+/// Largest side ICO entries support.
+const ICO_MAX: u32 = 256;
+
 fn convert_imageio(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
     let (source, image) = validated_source(input)?;
     ctl.report(0.2);
+    if to == Format::Ico {
+        let options = thumbnail_options(ICO_MAX);
+        let icon = unsafe { source.thumbnail_at_index(0, Some(immutable(&options))) }
+            .ok_or_else(|| Error::Decode("could not decode image".into()))?;
+        return encode_with_destination(None, Some(&*square(&icon)?), None, to, output);
+    }
     if orientation(&source) <= 1 {
         let properties = image_properties(&source, false);
         encode_with_destination(Some(&source), None, properties.as_deref(), to, output)
@@ -290,8 +334,51 @@ fn thumbnail_options(max_pixel_size: u32) -> Options {
     dict
 }
 
+/// ICO entries must be square and a standard icon size: fit the image,
+/// centered, on the smallest transparent canvas of 16/32/48/64/128/256 px
+/// that holds its longest side.
+fn square(image: &CGImage) -> Result<CFRetained<CGImage>, Error> {
+    let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let longest = width.max(height).max(1);
+    let side = [16, 32, 48, 64, 128, ICO_MAX as usize]
+        .into_iter()
+        .find(|&s| s >= longest)
+        .unwrap_or(ICO_MAX as usize);
+    let scale = side as f64 / longest as f64;
+    let (w, h) = (width as f64 * scale, height as f64 * scale);
+    let space = srgb().ok_or_else(|| Error::Backend("no sRGB colorspace".into()))?;
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            side,
+            side,
+            8,
+            side * 4,
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .ok_or_else(|| Error::Backend("CGBitmapContextCreate failed".into()))?;
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(
+            CGPoint::new((side as f64 - w) / 2.0, (side as f64 - h) / 2.0),
+            CGSize::new(w, h),
+        ),
+        Some(image),
+    );
+    CGBitmapContextCreateImage(Some(&context))
+        .ok_or_else(|| Error::Backend("CGBitmapContextCreateImage failed".into()))
+}
+
 /// Premultiplied-RGBA bytes → CGImage.
-fn cgimage_from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<CFRetained<CGImage>, Error> {
+pub(crate) fn cgimage_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<CFRetained<CGImage>, Error> {
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent};
     let data = CFData::from_bytes(rgba);
     let provider = CGDataProvider::with_cf_data(Some(&data))
         .ok_or_else(|| Error::Backend("CGDataProviderCreate failed".into()))?;
@@ -315,7 +402,7 @@ fn cgimage_from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<CFRetained<
 }
 
 /// CGImage → unpremultiplied RGBA bytes in a fresh buffer (top-down rows).
-fn rgba_from_cgimage(image: &CGImage) -> Result<(Vec<u8>, u32, u32), Error> {
+pub(crate) fn rgba_from_cgimage(image: &CGImage) -> Result<(Vec<u8>, u32, u32), Error> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
     let mut buffer = vec![0u8; width * height * 4];
@@ -360,19 +447,16 @@ fn unpremultiply(buffer: &mut [u8]) {
     }
 }
 
-fn decode_webp(input: &Path) -> Result<(Vec<u8>, u32, u32), Error> {
-    let bytes = std::fs::read(input).map_err(Error::Io)?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP)
-        .map_err(|e| Error::Decode(e.to_string()))?;
-    let rgba = image.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    Ok((rgba.into_raw(), width, height))
-}
-
-fn encode_webp(rgba: &[u8], width: u32, height: u32, output: &Path) -> Result<(), Error> {
+pub(crate) fn encode_webp(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    output: &Path,
+    quality: f32,
+) -> Result<(), Error> {
     let mut config =
         webp::WebPConfig::new().map_err(|_| Error::Backend("WebPConfig init failed".into()))?;
-    config.quality = 85.0;
+    config.quality = quality;
     config.method = 2;
     config.thread_level = 1;
     config.lossless = 0;
@@ -382,36 +466,36 @@ fn encode_webp(rgba: &[u8], width: u32, height: u32, output: &Path) -> Result<()
     std::fs::write(output, &*memory).map_err(Error::Io)
 }
 
-fn rasterize_svg(input: &Path) -> Result<(Vec<u8>, u32, u32), Error> {
-    use resvg::{tiny_skia, usvg};
-    let data = std::fs::read(input).map_err(Error::Io)?;
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    let tree = usvg::Tree::from_data(&data, &options).map_err(|e| Error::Decode(e.to_string()))?;
-    let size = tree.size();
-    let (width, height) = (size.width(), size.height());
-    if width <= 0.0 || height <= 0.0 {
-        return Err(Error::Decode("empty SVG".into()));
-    }
-    let longest = width.max(height);
-    let scale = if longest < 2048.0 {
-        2048.0 / longest
-    } else {
-        1.0
-    }
-    .min(8192.0 / longest);
-    let (rw, rh) = (
-        (width * scale).round() as u32,
-        (height * scale).round() as u32,
-    );
-    let mut pixmap = tiny_skia::Pixmap::new(rw, rh)
-        .ok_or_else(|| Error::Backend("could not allocate pixmap".into()))?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    Ok((pixmap.data().to_vec(), rw, rh))
+/// Render an SVG with AppKit's native renderer: the long side is scaled up
+/// to 2048 px (never down) and capped at 8192 px, or fit to `ICO_MAX` for icons.
+fn rasterize_svg(input: &Path, icon: bool) -> Result<CFRetained<CGImage>, Error> {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSImage;
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    let path = input
+        .to_str()
+        .ok_or_else(|| Error::Backend("non-UTF-8 path".into()))?;
+    objc2::rc::autoreleasepool(|_| {
+        let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path))
+            .ok_or_else(|| Error::Decode("not a readable SVG".into()))?;
+        let size = image.size();
+        let longest = size.width.max(size.height);
+        if !longest.is_finite() || longest <= 0.0 {
+            return Err(Error::Decode("empty SVG".into()));
+        }
+        let scale = if icon {
+            ICO_MAX as f64 / longest
+        } else {
+            (2048.0 / longest).max(1.0).min(8192.0 / longest)
+        };
+        let mut rect = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new((size.width * scale).round(), (size.height * scale).round()),
+        );
+        let cg = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }
+            .ok_or_else(|| Error::Decode("could not render SVG".into()))?;
+        Ok(cg.retain())
+    })
 }
 
 impl Backend for ImageIoBackend {
@@ -434,41 +518,28 @@ impl Backend for ImageIoBackend {
         if ctl.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if to == Format::Webp && from == Format::Webp {
-            let (rgba, w, h) = decode_webp(input)?;
-            return encode_webp(&rgba, w, h, output);
-        }
+        let image = match from {
+            Format::Svg => rasterize_svg(input, to == Format::Ico)?,
+            _ if to == Format::Webp => {
+                let (source, image) = validated_source(input)?;
+                oriented_image(&source, &image)?
+            }
+            _ => return convert_imageio(input, to, output, ctl),
+        };
+        ctl.report(0.5);
         if to == Format::Webp {
-            let (rgba, w, h) = match from {
-                Format::Svg => rasterize_svg(input)?,
-                _ => {
-                    let (source, image) = validated_source(input)?;
-                    let image = oriented_image(&source, &image)?;
-                    rgba_from_cgimage(&image)?
-                }
-            };
-            return encode_webp(&rgba, w, h, output);
-        }
-        match from {
-            Format::Svg => {
-                let (rgba, w, h) = rasterize_svg(input)?;
-                ctl.report(0.5);
-                let image = cgimage_from_rgba(&rgba, w, h)?;
-                encode_with_destination(None, Some(&image), None, to, output)
-            }
-            Format::Webp => {
-                let (mut rgba, w, h) = decode_webp(input)?;
-                unpremultiply(&mut rgba);
-                let image = cgimage_from_rgba(&rgba, w, h)?;
-                encode_with_destination(None, Some(&image), None, to, output)
-            }
-            _ => convert_imageio(input, to, output, ctl),
+            let (rgba, w, h) = rgba_from_cgimage(&image)?;
+            encode_webp(&rgba, w, h, output, 85.0)
+        } else if to == Format::Ico {
+            encode_with_destination(None, Some(&*square(&image)?), None, to, output)
+        } else {
+            encode_with_destination(None, Some(&image), None, to, output)
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -484,27 +555,44 @@ mod tests {
         ImageIoBackend::new()
     }
 
-    fn png_with_alpha(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        let mut image = image::RgbaImage::new(40, 20);
-        for (x, _, pixel) in image.enumerate_pixels_mut() {
-            *pixel = if x < 20 {
-                image::Rgba([200, 10, 10, 255])
-            } else {
-                image::Rgba([0, 0, 0, 0])
-            };
+    /// Encode an image natively; pixels are straight RGBA (keep alpha 0 or 255).
+    pub(crate) fn write_image(
+        path: PathBuf,
+        (w, h): (u32, u32),
+        to: Format,
+        pixel: impl Fn(u32, u32) -> [u8; 4],
+    ) -> PathBuf {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&pixel(x, y));
+            }
         }
-        image.save(&path).unwrap();
+        let image = cgimage_from_rgba(&rgba, w, h).unwrap();
+        encode_with_destination(None, Some(&image), None, to, &path).unwrap();
         path
     }
 
-    fn jpeg(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
-        let path = dir.join(name);
-        let image = image::RgbImage::from_fn(w, h, |x, y| {
-            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
-        });
-        image.save(&path).unwrap();
-        path
+    /// Decoded (unpremultiplied RGBA, width, height).
+    pub(crate) fn decode(path: &Path) -> (Vec<u8>, u32, u32) {
+        let (source, image) = validated_source(path).unwrap();
+        rgba_from_cgimage(&oriented_image(&source, &image).unwrap()).unwrap()
+    }
+
+    fn png_with_alpha(dir: &Path, name: &str) -> PathBuf {
+        write_image(dir.join(name), (40, 20), Format::Png, |x, _| {
+            if x < 20 {
+                [200, 10, 10, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
+    }
+
+    pub(crate) fn jpeg(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
+        write_image(dir.join(name), (w, h), Format::Jpeg, |x, y| {
+            [(x % 256) as u8, (y % 256) as u8, 128, 255]
+        })
     }
 
     #[test]
@@ -528,9 +616,10 @@ mod tests {
         backend()
             .convert(&input, Format::Png, Format::Jpeg, &out, &ctl())
             .unwrap();
-        let decoded = image::open(&out).unwrap().to_rgb8();
-        assert_eq!((decoded.width(), decoded.height()), (40, 20));
-        let transparent_pixel = decoded.get_pixel(30, 10);
+        let (rgba, w, h) = decode(&out);
+        assert_eq!((w, h), (40, 20));
+        let at = ((10 * w + 30) * 4) as usize;
+        let transparent_pixel = &rgba[at..at + 3];
         assert!(
             transparent_pixel[0] > 200 && transparent_pixel[1] > 200 && transparent_pixel[2] > 200,
             "transparent area should be white, got {transparent_pixel:?}"
@@ -546,8 +635,8 @@ mod tests {
         let png = dir.path().join("out.png");
         b.convert(&input, Format::Jpeg, Format::Png, &png, &ctl())
             .unwrap();
-        let decoded = image::open(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (64, 32));
+        let (_, w, h) = decode(&png);
+        assert_eq!((w, h), (64, 32));
         if decodes.contains(&Format::Heic) && encodes.contains(&Format::Heic) {
             let heic = dir.path().join("out.heic");
             b.convert(&input, Format::Jpeg, Format::Heic, &heic, &ctl())
@@ -555,8 +644,8 @@ mod tests {
             let back = dir.path().join("back.png");
             b.convert(&heic, Format::Heic, Format::Png, &back, &ctl())
                 .unwrap();
-            let decoded = image::open(&back).unwrap();
-            assert_eq!((decoded.width(), decoded.height()), (64, 32));
+            let (_, w, h) = decode(&back);
+            assert_eq!((w, h), (64, 32));
         }
     }
 
@@ -584,8 +673,8 @@ mod tests {
         backend()
             .convert(&rotated, Format::Jpeg, Format::Png, &out, &ctl())
             .unwrap();
-        let decoded = image::open(&out).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (20, 40));
+        let (_, w, h) = decode(&out);
+        assert_eq!((w, h), (20, 40));
     }
 
     #[test]
@@ -596,17 +685,13 @@ mod tests {
         let webp = dir.path().join("out.webp");
         b.convert(&input, Format::Jpeg, Format::Webp, &webp, &ctl())
             .unwrap();
-        let decoded = image::load_from_memory_with_format(
-            &std::fs::read(&webp).unwrap(),
-            image::ImageFormat::WebP,
-        )
-        .unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (48, 24));
+        let (_, w, h) = decode(&webp);
+        assert_eq!((w, h), (48, 24));
         let back = dir.path().join("back.png");
         b.convert(&webp, Format::Webp, Format::Png, &back, &ctl())
             .unwrap();
-        let decoded = image::open(&back).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (48, 24));
+        let (_, w, h) = decode(&back);
+        assert_eq!((w, h), (48, 24));
     }
 
     #[test]
@@ -622,10 +707,30 @@ mod tests {
         backend()
             .convert(&svg, Format::Svg, Format::Png, &out, &ctl())
             .unwrap();
-        let decoded = image::open(&out).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
-        let pixel = decoded.to_rgba8().get_pixel(1024, 512).0;
-        assert_eq!([pixel[0], pixel[1], pixel[2]], [0x33, 0x66, 0x99]);
+        let (rgba, w, h) = decode(&out);
+        assert_eq!((w, h), (2048, 1024));
+        let at = ((512 * w + 1024) * 4) as usize;
+        let pixel = &rgba[at..at + 3];
+        for (got, want) in pixel.iter().zip([0x33u8, 0x66, 0x99]) {
+            assert!(got.abs_diff(want) <= 2, "pixel {pixel:?}");
+        }
+        let icon = dir.path().join("icon.ico");
+        backend()
+            .convert(&svg, Format::Svg, Format::Ico, &icon, &ctl())
+            .unwrap();
+        assert_eq!(decode(&icon).1, 256);
+    }
+
+    #[test]
+    fn raster_to_ico_snaps_to_icon_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = jpeg(dir.path(), "in.jpg", 160, 120);
+        let icon = dir.path().join("out.ico");
+        backend()
+            .convert(&input, Format::Jpeg, Format::Ico, &icon, &ctl())
+            .unwrap();
+        let (_, w, h) = decode(&icon);
+        assert_eq!((w, h), (256, 256));
     }
 
     #[test]
@@ -664,12 +769,8 @@ mod tests {
         backend()
             .convert(&rotated, Format::Jpeg, Format::Webp, &out, &ctl())
             .unwrap();
-        let decoded = image::load_from_memory_with_format(
-            &std::fs::read(&out).unwrap(),
-            image::ImageFormat::WebP,
-        )
-        .unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (20, 40));
+        let (_, w, h) = decode(&out);
+        assert_eq!((w, h), (20, 40));
     }
 
     #[test]
@@ -694,10 +795,9 @@ mod timing_tests {
     fn orientation6_4000x3000_timing() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("big.jpg");
-        let img = image::RgbImage::from_fn(4000, 3000, |x, y| {
-            image::Rgb([(x % 251) as u8, (y % 251) as u8, ((x * y) % 251) as u8])
+        tests::write_image(input.clone(), (4000, 3000), Format::Jpeg, |x, y| {
+            [(x % 251) as u8, (y % 251) as u8, ((x * y) % 251) as u8, 255]
         });
-        img.save(&input).unwrap();
         // stamp orientation 6 via ImageIO
         let url = cf_url(&input).unwrap();
         let source = unsafe { CGImageSource::with_url(&url, None).unwrap() };
@@ -723,7 +823,7 @@ mod timing_tests {
             "orientation6 4000x3000 JPEG->PNG: {} ms",
             start.elapsed().as_millis()
         );
-        let decoded = image::open(&out).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (3000, 4000));
+        let (_, w, h) = tests::decode(&out);
+        assert_eq!((w, h), (3000, 4000));
     }
 }

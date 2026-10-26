@@ -15,282 +15,170 @@ pub enum Category {
     Archive,
 }
 
-/// A concrete file format the engine knows how to name and (sometimes) convert.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Format {
-    Jpeg,
-    Png,
-    Webp,
-    Heic,
-    Tiff,
-    Avif,
-    Bmp,
-    Gif,
-    Svg,
-    Srt,
-    Vtt,
-    Txt,
-    Zip,
-    Tar,
-    TarGz,
-    Rar,
-    Pdf,
-    Docx,
-    Doc,
-    Odt,
-    Pages,
-    Md,
-    Rtf,
-    Html,
-    Epub,
-    Pptx,
-    Ppt,
-    Xlsx,
-    Xls,
-    Ods,
-    Csv,
-    Tsv,
-    Mp3,
-    M4a,
-    Wav,
-    Flac,
-    Ogg,
-    Opus,
-    Aiff,
-    Wma,
-    Mp4,
-    Mov,
-    Mkv,
-    Webm,
-    Avi,
-    Wmv,
+macro_rules! formats {
+    ($($variant:ident $ext:literal $label:literal $category:ident,)*) => {
+        /// A concrete file format the engine knows how to name and
+        /// (sometimes) convert.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+        pub enum Format {
+            $($variant,)*
+        }
+
+        impl Format {
+            /// Every declared format, in declaration order. Used by the engine
+            /// to enumerate "any other supported" targets deterministically.
+            pub const ALL: &[Format] = &[$(Format::$variant,)*];
+
+            /// The category this format belongs to.
+            pub fn category(self) -> Category {
+                match self {
+                    $(Format::$variant => Category::$category,)*
+                }
+            }
+
+            /// Canonical lowercase extension without a dot ("tar.gz" for `TarGz`).
+            pub fn extension(self) -> &'static str {
+                match self {
+                    $(Format::$variant => $ext,)*
+                }
+            }
+
+            /// Short uppercase label for the wheel slice.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Format::$variant => $label,)*
+                }
+            }
+        }
+    };
+}
+
+formats! {
+    Jpeg "jpg" "JPG" Image,
+    Png "png" "PNG" Image,
+    Webp "webp" "WEBP" Image,
+    Heic "heic" "HEIC" Image,
+    Tiff "tiff" "TIFF" Image,
+    Avif "avif" "AVIF" Image,
+    Bmp "bmp" "BMP" Image,
+    Gif "gif" "GIF" Image,
+    Ico "ico" "ICO" Image,
+    Svg "svg" "SVG" Image,
+    Raw "raw" "RAW" Image,
+    Psd "psd" "PSD" Image,
+    Jxl "jxl" "JXL" Image,
+    Pdf "pdf" "PDF" Pdf,
+    Docx "docx" "DOCX" Document,
+    Doc "doc" "DOC" Document,
+    Odt "odt" "ODT" Document,
+    Pages "pages" "PAGES" Document,
+    Rtf "rtf" "RTF" Document,
+    Html "html" "HTML" Document,
+    Md "md" "MD" Document,
+    Txt "txt" "TXT" Document,
+    Epub "epub" "EPUB" Ebook,
+    Pptx "pptx" "PPTX" Slides,
+    Ppt "ppt" "PPT" Slides,
+    Xlsx "xlsx" "XLSX" Spreadsheet,
+    Xls "xls" "XLS" Spreadsheet,
+    Ods "ods" "ODS" Spreadsheet,
+    Csv "csv" "CSV" Spreadsheet,
+    Tsv "tsv" "TSV" Spreadsheet,
+    Srt "srt" "SRT" Subtitle,
+    Vtt "vtt" "VTT" Subtitle,
+    Zip "zip" "ZIP" Archive,
+    Tar "tar" "TAR" Archive,
+    TarGz "tar.gz" "GZIP" Archive,
+    TarXz "tar.xz" "XZ" Archive,
+    TarBz2 "tar.bz2" "BZ2" Archive,
+    SevenZ "7z" "7Z" Archive,
+    Rar "rar" "RAR" Archive,
+    Mp3 "mp3" "MP3" Audio,
+    M4a "m4a" "M4A" Audio,
+    Wav "wav" "WAV" Audio,
+    Flac "flac" "FLAC" Audio,
+    Aiff "aiff" "AIFF" Audio,
+    Aac "aac" "AAC" Audio,
+    Ogg "ogg" "OGG" Audio,
+    Opus "opus" "OPUS" Audio,
+    Wma "wma" "WMA" Audio,
+    Mp4 "mp4" "MP4" Video,
+    Mov "mov" "MOV" Video,
+    M4v "m4v" "M4V" Video,
+    Mkv "mkv" "MKV" Video,
+    Webm "webm" "WEBM" Video,
+    Avi "avi" "AVI" Video,
+    Wmv "wmv" "WMV" Video,
+    Mpeg "mpg" "MPEG" Video,
+    Flv "flv" "FLV" Video,
+    ThreeGp "3gp" "3GP" Video,
 }
 
 impl Format {
-    /// Every declared format, in declaration order. Used by the engine to
-    /// enumerate "any other supported" targets deterministically.
-    pub const ALL: [Format; 46] = [
-        Format::Jpeg,
-        Format::Png,
-        Format::Webp,
-        Format::Heic,
-        Format::Tiff,
-        Format::Avif,
-        Format::Bmp,
-        Format::Gif,
-        Format::Svg,
-        Format::Srt,
-        Format::Vtt,
-        Format::Txt,
-        Format::Zip,
-        Format::Tar,
-        Format::TarGz,
-        Format::Rar,
-        Format::Pdf,
-        Format::Docx,
-        Format::Doc,
-        Format::Odt,
-        Format::Pages,
-        Format::Md,
-        Format::Rtf,
-        Format::Html,
-        Format::Epub,
-        Format::Pptx,
-        Format::Ppt,
-        Format::Xlsx,
-        Format::Xls,
-        Format::Ods,
-        Format::Csv,
-        Format::Tsv,
-        Format::Mp3,
-        Format::M4a,
-        Format::Wav,
-        Format::Flac,
-        Format::Ogg,
-        Format::Opus,
-        Format::Aiff,
-        Format::Wma,
-        Format::Mp4,
-        Format::Mov,
-        Format::Mkv,
-        Format::Webm,
-        Format::Avi,
-        Format::Wmv,
-    ];
-
-    /// The category this format belongs to.
-    pub fn category(self) -> Category {
-        use Format::*;
-        match self {
-            Jpeg | Png | Webp | Heic | Tiff | Avif | Bmp | Gif | Svg => Category::Image,
-            Srt | Vtt => Category::Subtitle,
-            Zip | Tar | TarGz | Rar => Category::Archive,
-            Epub => Category::Ebook,
-            Pptx | Ppt => Category::Slides,
-            Xlsx | Xls | Ods | Csv | Tsv => Category::Spreadsheet,
-            Pdf => Category::Pdf,
-            Docx | Doc | Odt | Pages | Md | Rtf | Html | Txt => Category::Document,
-            Mp3 | M4a | Wav | Flac | Ogg | Opus | Aiff | Wma => Category::Audio,
-            Mp4 | Mov | Mkv | Webm | Avi | Wmv => Category::Video,
-        }
-    }
-
-    /// Canonical lowercase extension without a dot ("tar.gz" for `TarGz`).
-    pub fn extension(self) -> &'static str {
-        use Format::*;
-        match self {
-            Jpeg => "jpg",
-            Png => "png",
-            Webp => "webp",
-            Heic => "heic",
-            Tiff => "tiff",
-            Avif => "avif",
-            Bmp => "bmp",
-            Gif => "gif",
-            Svg => "svg",
-            Srt => "srt",
-            Vtt => "vtt",
-            Txt => "txt",
-            Zip => "zip",
-            Tar => "tar",
-            TarGz => "tar.gz",
-            Rar => "rar",
-            Pdf => "pdf",
-            Docx => "docx",
-            Doc => "doc",
-            Odt => "odt",
-            Pages => "pages",
-            Md => "md",
-            Rtf => "rtf",
-            Html => "html",
-            Epub => "epub",
-            Pptx => "pptx",
-            Ppt => "ppt",
-            Xlsx => "xlsx",
-            Xls => "xls",
-            Ods => "ods",
-            Csv => "csv",
-            Tsv => "tsv",
-            Mp3 => "mp3",
-            M4a => "m4a",
-            Wav => "wav",
-            Flac => "flac",
-            Ogg => "ogg",
-            Opus => "opus",
-            Aiff => "aiff",
-            Wma => "wma",
-            Mp4 => "mp4",
-            Mov => "mov",
-            Mkv => "mkv",
-            Webm => "webm",
-            Avi => "avi",
-            Wmv => "wmv",
-        }
-    }
-
-    /// Short uppercase label for the wheel slice.
-    pub fn label(self) -> &'static str {
-        use Format::*;
-        match self {
-            Jpeg => "JPG",
-            Png => "PNG",
-            Webp => "WEBP",
-            Heic => "HEIC",
-            Tiff => "TIFF",
-            Avif => "AVIF",
-            Bmp => "BMP",
-            Gif => "GIF",
-            Svg => "SVG",
-            Srt => "SRT",
-            Vtt => "VTT",
-            Txt => "TXT",
-            Zip => "ZIP",
-            Tar => "TAR",
-            TarGz => "GZIP",
-            Rar => "RAR",
-            Pdf => "PDF",
-            Docx => "DOCX",
-            Doc => "DOC",
-            Odt => "ODT",
-            Pages => "PAGES",
-            Md => "MD",
-            Rtf => "RTF",
-            Html => "HTML",
-            Epub => "EPUB",
-            Pptx => "PPTX",
-            Ppt => "PPT",
-            Xlsx => "XLSX",
-            Xls => "XLS",
-            Ods => "ODS",
-            Csv => "CSV",
-            Tsv => "TSV",
-            Mp3 => "MP3",
-            M4a => "M4A",
-            Wav => "WAV",
-            Flac => "FLAC",
-            Ogg => "OGG",
-            Opus => "OPUS",
-            Aiff => "AIFF",
-            Wma => "WMA",
-            Mp4 => "MP4",
-            Mov => "MOV",
-            Mkv => "MKV",
-            Webm => "WEBM",
-            Avi => "AVI",
-            Wmv => "WMV",
-        }
-    }
-
     /// Parse an extension (no dot, case-insensitive) or a common alias.
     pub fn from_extension(ext: &str) -> Option<Format> {
         use Format::*;
         Some(match ext.to_lowercase().as_str() {
-            "jpg" | "jpeg" => Jpeg,
+            "jpg" | "jpeg" | "jpe" | "jfif" => Jpeg,
             "png" => Png,
             "webp" => Webp,
-            "heic" | "heif" => Heic,
+            "heic" | "heif" | "hif" => Heic,
             "tiff" | "tif" => Tiff,
             "avif" => Avif,
             "bmp" => Bmp,
             "gif" => Gif,
+            "ico" => Ico,
             "svg" => Svg,
-            "srt" => Srt,
-            "vtt" => Vtt,
-            "txt" | "text" => Txt,
-            "zip" => Zip,
-            "tar" => Tar,
-            "tar.gz" | "tgz" => TarGz,
-            "rar" => Rar,
+            "dng" | "cr2" | "cr3" | "crw" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "raf"
+            | "orf" | "rw2" | "rwl" | "pef" | "srw" | "x3f" | "erf" | "mos" | "3fr" | "fff"
+            | "iiq" => Raw,
+            "psd" => Psd,
+            "jxl" => Jxl,
             "pdf" => Pdf,
             "docx" => Docx,
             "doc" => Doc,
             "odt" => Odt,
             "pages" => Pages,
-            "md" | "markdown" => Md,
             "rtf" => Rtf,
-            "html" | "htm" => Html,
+            "html" | "htm" | "xhtml" => Html,
+            "md" | "markdown" | "mdown" | "mkd" => Md,
+            "txt" | "text" => Txt,
             "epub" => Epub,
             "pptx" => Pptx,
             "ppt" => Ppt,
-            "xlsx" => Xlsx,
+            "xlsx" | "xlsm" => Xlsx,
             "xls" => Xls,
             "ods" => Ods,
             "csv" => Csv,
-            "tsv" => Tsv,
+            "tsv" | "tab" => Tsv,
+            "srt" => Srt,
+            "vtt" => Vtt,
+            "zip" => Zip,
+            "tar" => Tar,
+            "tar.gz" | "tgz" => TarGz,
+            "tar.xz" | "txz" => TarXz,
+            "tar.bz2" | "tbz" | "tbz2" => TarBz2,
+            "7z" => SevenZ,
+            "rar" => Rar,
             "mp3" => Mp3,
-            "m4a" => M4a,
-            "wav" => Wav,
+            "m4a" | "m4b" => M4a,
+            "wav" | "wave" => Wav,
             "flac" => Flac,
-            "ogg" => Ogg,
+            "aiff" | "aif" | "aifc" => Aiff,
+            "aac" => Aac,
+            "ogg" | "oga" => Ogg,
             "opus" => Opus,
-            "aiff" | "aif" => Aiff,
             "wma" => Wma,
             "mp4" => Mp4,
-            "mov" => Mov,
+            "mov" | "qt" => Mov,
+            "m4v" => M4v,
             "mkv" => Mkv,
             "webm" => Webm,
             "avi" => Avi,
             "wmv" => Wmv,
+            "mpg" | "mpeg" | "m2v" | "ts" | "mts" | "m2ts" | "vob" => Mpeg,
+            "flv" | "f4v" => Flv,
+            "3gp" | "3g2" => ThreeGp,
             _ => return None,
         })
     }
@@ -322,8 +210,37 @@ impl Format {
             return match &head[8..12] {
                 b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some(Heic),
                 b"avif" | b"avis" => Some(Avif),
+                b"qt  " => Some(Mov),
+                b"M4A " | b"M4B " => Some(M4a),
+                b"M4V " | b"M4VH" | b"M4VP" => Some(M4v),
+                brand if brand.starts_with(b"3g") => Some(ThreeGp),
+                b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"dash" => Some(Mp4),
                 _ => None,
             };
+        }
+        if head.len() >= 12 && &head[0..4] == b"RIFF" {
+            match &head[8..12] {
+                b"WAVE" => return Some(Wav),
+                b"AVI " => return Some(Avi),
+                _ => {}
+            }
+        }
+        if head.len() >= 12 && &head[0..4] == b"FORM" && matches!(&head[8..12], b"AIFF" | b"AIFC") {
+            return Some(Aiff);
+        }
+        for (magic, format) in [
+            (&b"OggS"[..], Ogg),
+            (b"fLaC", Flac),
+            (b"ID3", Mp3),
+            (b"\x1A\x45\xDF\xA3", Mkv),
+            (b"8BPS", Psd),
+            (b"7z\xBC\xAF\x27\x1C", SevenZ),
+            (b"\xFD7zXZ\x00", TarXz),
+            (b"BZh", TarBz2),
+        ] {
+            if head.starts_with(magic) {
+                return Some(format);
+            }
         }
         if head.starts_with(b"%PDF") {
             return Some(Pdf);
@@ -354,25 +271,31 @@ impl Format {
     }
 }
 
-/// Detect a file's format: extension first (`.tar.gz` counts as one suffix),
-/// then magic numbers on the file head. Directories return `None`.
+/// Format implied by the file name alone (`.tar.gz` and friends count as one
+/// suffix). No disk access, so it is safe on latency-sensitive paths.
+pub fn format_from_name(path: &Path) -> Option<Format> {
+    let name = path.file_name()?.to_str()?.to_lowercase();
+    for (suffix, format) in [
+        (".tar.gz", Format::TarGz),
+        (".tar.xz", Format::TarXz),
+        (".tar.bz2", Format::TarBz2),
+    ] {
+        if name.len() > suffix.len() && name.ends_with(suffix) {
+            return Some(format);
+        }
+    }
+    let (_, ext) = name.rsplit_once('.')?;
+    Format::from_extension(ext)
+}
+
+/// Detect a file's format: extension first, then magic numbers on the file
+/// head. Directories return `None`.
 pub fn detect(path: &Path) -> Option<Format> {
     if !path.is_file() {
         return None;
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let name = name.to_lowercase();
-        if let Some(base) = name.strip_suffix(".tar.gz")
-            && !base.is_empty()
-        {
-            return Some(Format::TarGz);
-        }
-        if let Some(format) = name
-            .rsplit_once('.')
-            .and_then(|(_, ext)| Format::from_extension(ext))
-        {
-            return Some(format);
-        }
+    if let Some(format) = format_from_name(path) {
+        return Some(format);
     }
     let mut head = [0u8; 512];
     let n = std::fs::File::open(path)

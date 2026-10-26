@@ -358,6 +358,7 @@ pub fn debug_panel(autoshow: bool) {
                                 log::debug!("panel view update failed: {error}");
                             }
                         }
+                        DragEvent::ModifierReleased { .. } => {}
                         DragEvent::Ended { .. } => {
                             if let Some(panel) = panel_view.borrow().as_ref() {
                                 panel.hide();

@@ -22,7 +22,13 @@ impl Backend for ArchiveBackend {
     fn can_convert(&self, from: Format, to: Format) -> bool {
         matches!(
             from,
-            Format::Zip | Format::Tar | Format::TarGz | Format::Rar
+            Format::Zip
+                | Format::Tar
+                | Format::TarGz
+                | Format::TarXz
+                | Format::TarBz2
+                | Format::SevenZ
+                | Format::Rar
         ) && matches!(to, Format::Zip | Format::Tar | Format::TarGz)
     }
 
@@ -38,8 +44,7 @@ impl Backend for ArchiveBackend {
             Format::Zip => repack_zip(input, to, output, ctl),
             Format::Tar => repack_tar(input, false, to, output, ctl),
             Format::TarGz => repack_tar(input, true, to, output, ctl),
-            Format::Rar => repack_rar(input, to, output, ctl),
-            _ => Err(Error::Unsupported),
+            _ => repack_bsdtar(input, to, output, ctl),
         }
     }
 }
@@ -85,7 +90,7 @@ impl<R: Seek> Seek for Meter<R> {
 }
 
 /// Reject absolute paths and `..` components (zip-slip).
-fn ensure_safe(path: &Path) -> Result<String, Error> {
+pub(crate) fn ensure_safe(path: &Path) -> Result<String, Error> {
     if path.is_absolute()
         || path.components().any(|c| {
             matches!(
@@ -104,7 +109,7 @@ fn ensure_safe(path: &Path) -> Result<String, Error> {
         .ok_or_else(|| Error::Backend("non-UTF-8 path in archive".into()))
 }
 
-fn zip_options(mode: Option<u32>, mtime: Option<zip::DateTime>) -> SimpleFileOptions {
+pub(crate) fn zip_options(mode: Option<u32>, mtime: Option<zip::DateTime>) -> SimpleFileOptions {
     let mut options =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     if let Some(mode) = mode {
@@ -116,7 +121,7 @@ fn zip_options(mode: Option<u32>, mtime: Option<zip::DateTime>) -> SimpleFileOpt
     options
 }
 
-fn unix_to_zip_time(secs: u64) -> Option<zip::DateTime> {
+pub(crate) fn unix_to_zip_time(secs: u64) -> Option<zip::DateTime> {
     let days = (secs / 86_400) as i64;
     let seconds = secs % 86_400;
     let (year, month, day) = civil_from_days(days);
@@ -203,7 +208,10 @@ fn copy_zip_entry_to_tar<W: Write>(
     let mut entry = archive
         .by_index(index)
         .map_err(|e| Error::Decode(e.to_string()))?;
-    let name = ensure_safe(Path::new(entry.name()))?;
+    let name = entry
+        .name()
+        .map_err(|e| Error::Decode(e.to_string()))
+        .and_then(|name| ensure_safe(Path::new(&*name)))?;
     let mode = entry.unix_mode();
     let mtime = entry.last_modified().as_ref().map(zip_time_to_unix);
     let mut header = tar::Header::new_gnu();
@@ -244,7 +252,10 @@ fn copy_zip_entry_to_zip(
     let mut entry = archive
         .by_index(index)
         .map_err(|e| Error::Decode(e.to_string()))?;
-    let name = ensure_safe(Path::new(entry.name()))?;
+    let name = entry
+        .name()
+        .map_err(|e| Error::Decode(e.to_string()))
+        .and_then(|name| ensure_safe(Path::new(&*name)))?;
     let options = zip_options(entry.unix_mode(), entry.last_modified());
     if entry.is_dir() {
         writer
@@ -366,47 +377,37 @@ fn copy_tar_entry_to_zip<R: Read>(
     Ok(())
 }
 
-fn repack_rar(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
-    let names = Command::new("/usr/bin/bsdtar")
-        .arg("-tf")
-        .arg(input)
-        .output()
-        .map_err(Error::Io)?;
-    if !names.status.success() {
-        return Err(Error::Decode(format!(
-            "bsdtar could not read archive: {}",
-            String::from_utf8_lossy(&names.stderr).trim()
-        )));
-    }
-    for name in String::from_utf8_lossy(&names.stdout).lines() {
+/// Everything libarchive reads (RAR, 7z, xz/bzip2 tarballs) goes through
+/// `bsdtar`: list first to reject unsafe paths, then repack in one pass.
+fn repack_bsdtar(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
+    let mut names = String::new();
+    crate::process::run(Command::new(BSDTAR).arg("-tf").arg(input), ctl, |name| {
+        names.push_str(name);
+        names.push('\n');
+    })
+    .map_err(|error| match error {
+        Error::Backend(reason) => Error::Decode(reason),
+        other => other,
+    })?;
+    for name in names.lines() {
         ensure_safe(Path::new(name))?;
     }
     ctl.report(0.3);
-    let mut command = Command::new("/usr/bin/bsdtar");
+    let mut command = Command::new(BSDTAR);
     command.arg("-c").arg("-f").arg(output);
     match to {
-        Format::Zip => {
-            command.arg("--format").arg("zip");
-        }
-        Format::Tar => {
-            command.arg("--format").arg("ustar");
-        }
-        Format::TarGz => {
-            command.arg("--format").arg("ustar").arg("-z");
-        }
+        Format::Zip => command.args(["--format", "zip"]),
+        Format::Tar => command.args(["--format", "ustar"]),
+        Format::TarGz => command.args(["--format", "ustar", "-z"]),
         _ => return Err(Error::Unsupported),
-    }
+    };
     command.arg(format!("@{}", input.display()));
-    let result = command.output().map_err(Error::Io)?;
-    if !result.status.success() {
-        return Err(Error::Backend(format!(
-            "bsdtar failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        )));
-    }
+    crate::process::run(&mut command, ctl, |_| {})?;
     ctl.report(0.95);
     Ok(())
 }
+
+pub(crate) const BSDTAR: &str = "/usr/bin/bsdtar";
 
 #[cfg(test)]
 mod tests {
@@ -488,7 +489,7 @@ mod tests {
 
         let mut archive = ZipArchive::new(File::open(&back).unwrap()).unwrap();
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert_eq!(names, ["a.txt", "link", "sub/", "sub/b.txt"]);
@@ -573,10 +574,10 @@ mod tests {
         std::fs::write(&input, decode_hex(RAR_HEX)).unwrap();
         let (_, ctl) = ctl();
         let out = dir.path().join("out.zip");
-        repack_rar(&input, Format::Zip, &out, &ctl).unwrap();
+        repack_bsdtar(&input, Format::Zip, &out, &ctl).unwrap();
         let mut archive = ZipArchive::new(File::open(&out).unwrap()).unwrap();
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert!(names.contains(&"test.txt".to_string()));

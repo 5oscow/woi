@@ -2,10 +2,7 @@
 //! Markdown (chained through `textutil` for office targets).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+use std::process::Command;
 
 use crate::backend::{Backend, Control, Error};
 use crate::format::Format;
@@ -26,7 +23,12 @@ fn textutil_format(format: Format) -> Option<&'static str> {
 
 /// Run textutil `input -> output` where output's extension selects the target
 /// format. `to` must be a format textutil supports. Kills the child on cancel.
-fn run_textutil(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
+pub(crate) fn run_textutil(
+    input: &Path,
+    to: Format,
+    output: &Path,
+    ctl: &Control,
+) -> Result<(), Error> {
     let format = textutil_format(to).ok_or(Error::Unsupported)?;
     let mut args = vec!["-convert".to_string(), format.to_string()];
     if to == Format::Txt || to == Format::Html {
@@ -43,57 +45,13 @@ fn run_textutil(input: &Path, to: Format, output: &Path, ctl: &Control) -> Resul
     args.push("-output".into());
     args.push(output.to_string_lossy().into_owned());
     args.push(input.to_string_lossy().into_owned());
-    let mut child = Command::new(TEXTUTIL)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Io)?;
-    // Poll the child on a timer; mpsc lets us take stderr without deadlocking
-    // on the child's output pipe (read after wait would also work for the small
-    // amount textutil writes, but keep it non-blocking anyway).
-    let (done_tx, done_rx) = mpsc::channel();
-    let stderr = child.stderr.take();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            use std::io::Read;
-            pipe.read_to_end(&mut buf).ok();
-        }
-        if done_tx.send(buf).is_err() {
-            log::debug!("textutil stderr receiver dropped");
-        }
-    });
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stderr = done_rx.try_recv().unwrap_or_default();
-                // textutil exits 0 even when the input can't be read — the
-                // output's existence is the real success signal.
-                if status.success() && output.is_file() {
-                    return Ok(());
-                }
-                let first = String::from_utf8_lossy(&stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("textutil produced no output")
-                    .to_string();
-                return Err(Error::Backend(first));
-            }
-            Ok(None) => {
-                if ctl.is_cancelled() {
-                    if let Err(error) = child.kill() {
-                        log::debug!("textutil kill: {error}");
-                    }
-                    if let Err(error) = child.wait() {
-                        log::debug!("textutil wait: {error}");
-                    }
-                    return Err(Error::Cancelled);
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(error) => return Err(Error::Io(error)),
-        }
+    crate::process::run(Command::new(TEXTUTIL).args(&args), ctl, |_| {})?;
+    // textutil exits 0 even when the input can't be read — the output's
+    // existence is the real success signal.
+    if output.is_file() {
+        Ok(())
+    } else {
+        Err(Error::Backend("textutil produced no output".into()))
     }
 }
 
@@ -198,15 +156,7 @@ impl Backend for MarkdownBackend {
                 std::fs::write(output, text).map_err(Error::Io)
             }
             (Format::Md, Format::Docx | Format::Rtf | Format::Doc | Format::Odt) => {
-                let dir = output.parent().unwrap_or_else(|| Path::new("."));
-                let html_path = unique_html_temp(dir);
-                let html = markdown_to_html(&std::fs::read_to_string(input).map_err(Error::Io)?);
-                std::fs::write(&html_path, html).map_err(Error::Io)?;
-                let result = run_textutil(&html_path, to, output, ctl);
-                if let Err(error) = std::fs::remove_file(&html_path) {
-                    log::debug!("temp html cleanup: {error}");
-                }
-                result
+                markdown_via_textutil(input, to, output, ctl)
             }
             (Format::Txt, Format::Md) => {
                 let text = std::fs::read(input).map_err(Error::Io)?;
@@ -215,6 +165,24 @@ impl Backend for MarkdownBackend {
             _ => Err(Error::Unsupported),
         }
     }
+}
+
+/// Markdown -> rendered HTML (temp file beside `output`) -> textutil `to`.
+pub(crate) fn markdown_via_textutil(
+    input: &Path,
+    to: Format,
+    output: &Path,
+    ctl: &Control,
+) -> Result<(), Error> {
+    let dir = output.parent().unwrap_or_else(|| Path::new("."));
+    let html_path = unique_html_temp(dir);
+    let html = markdown_to_html(&std::fs::read_to_string(input).map_err(Error::Io)?);
+    std::fs::write(&html_path, html).map_err(Error::Io)?;
+    let result = run_textutil(&html_path, to, output, ctl);
+    if let Err(error) = std::fs::remove_file(&html_path) {
+        log::debug!("temp html cleanup: {error}");
+    }
+    result
 }
 
 fn unique_html_temp(dir: &Path) -> PathBuf {

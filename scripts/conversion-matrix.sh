@@ -22,21 +22,30 @@ open("sample.md", "w").write("# Title\n\nSome *emphasis* and a list:\n\n- one\n-
 open("sample.html", "w").write("<html><head><title>t</title></head><body><h1>Hi</h1><p>para</p></body></html>")
 open("sample.srt", "w").write("1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n")
 open("sample.vtt", "w").write("WEBVTT\n\n00:01.000 --> 00:02.500\nHello\n\n00:03.000 --> 00:04.000\nWorld\n")
+open("sample.csv", "w").write("name,qty,note\nApple,3,\"crisp, red\"\nPear,10,007\n")
+import math, wave
+with wave.open("base.wav", "wb") as w:
+    w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100)
+    w.writeframes(b"".join(struct.pack("<hh", v, v) for v in (int(12000 * math.sin(i * 440 * 2 * math.pi / 44100)) for i in range(44100))))
 PY
 mkdir -p tree/sub && echo hello > tree/a.txt && echo world > tree/sub/b.txt
-(cd tree && zip -qr ../sample.zip . && tar -cf ../sample.tar . && tar -czf ../sample.tar.gz .)
+(cd tree && zip -qr ../sample.zip . && tar -cf ../sample.tar . && tar -czf ../sample.tar.gz . && tar -cJf ../sample.tar.xz . && tar -cjf ../sample.tar.bz2 . && tar --format 7zip -cf ../sample.7z .)
+FFMPEG=$(command -v ffmpeg || ls /opt/homebrew/bin/ffmpeg /usr/local/bin/ffmpeg 2>/dev/null | head -1)
+if [ -n "$FFMPEG" ]; then
+    "$FFMPEG" -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=15 -f lavfi -i sine=f=440 -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest sample.mov
+    "$FFMPEG" -hide_banner -loglevel error -i sample.mov -c copy sample.mkv
+else
+    echo "ffmpeg not found: video fixtures and ffmpeg-only targets skipped"
+fi
 
 run() { "$CLI" convert "$@" 2>&1; }
 for ext in jpg webp heic tiff avif bmp pdf; do run base.png "$ext" --out-dir . >/dev/null; done
 for ext in docx rtf doc odt; do run sample.txt "$ext" --out-dir . >/dev/null; done
-run sample.docx pdf >/dev/null 2>&1 || true
-python3 - <<'PY'
-import subprocess
-# 3-page PDF via cupsfilter-free route: reuse png->pdf, then keep as multi-page candidate if tools exist
-PY
+run sample.csv xlsx --out-dir . >/dev/null
+for ext in m4a flac aiff mp3; do run base.wav "$ext" --out-dir . >/dev/null; done
 
 pass=0; fail=0; total_ms=0
-for f in base.png base.jpg base.webp base.heic base.tiff base.avif base.bmp sample.svg base.pdf sample.txt sample.md sample.html sample.docx sample.rtf sample.doc sample.odt sample.srt sample.vtt sample.zip sample.tar sample.tar.gz; do
+for f in base.png base.jpg base.webp base.heic base.tiff base.avif base.bmp sample.svg base.pdf sample.txt sample.md sample.html sample.docx sample.rtf sample.doc sample.odt sample.srt sample.vtt sample.zip sample.tar sample.tar.gz sample.tar.xz sample.tar.bz2 sample.7z sample.csv sample.xlsx base.wav base.m4a base.flac base.aiff base.mp3 sample.mov sample.mkv; do
     [ -f "$f" ] || { echo "SKIP (fixture missing): $f"; continue; }
     opts=$("$CLI" formats "$f" 2>&1 | sed -n 's/.*-> //p')
     [ -n "$opts" ] || { echo "NOOPTS: $f"; continue; }

@@ -5,28 +5,39 @@ use crate::format::Format;
 /// supported targets in `Format::ALL` order.
 pub(crate) fn curated(input: Format) -> &'static [Format] {
     use Format::*;
+    const VIDEO: &[Format] = &[Mp4, Mov, Gif, Mp3, M4a, Webm, Mkv, Wav];
+    const AUDIO: &[Format] = &[Mp3, M4a, Wav, Flac, Aiff, Ogg, Opus];
     match input {
-        Jpeg => &[Png, Webp, Heic, Tiff, Avif, Bmp, Pdf],
-        Png => &[Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
+        Jpeg => &[Png, Webp, Heic, Tiff, Avif, Bmp, Pdf, Ico],
+        Png => &[Jpeg, Webp, Heic, Ico, Tiff, Avif, Bmp, Pdf],
         Heic => &[Jpeg, Png, Webp, Tiff, Avif, Bmp, Pdf],
-        Webp => &[Png, Jpeg, Heic, Tiff, Avif, Bmp, Pdf],
-        Tiff | Avif | Bmp => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
-        Gif => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
-        Svg => &[Png, Jpeg, Webp, Heic, Tiff, Avif],
+        Webp => &[Png, Jpeg, Heic, Tiff, Avif, Bmp, Pdf, Ico],
+        Tiff | Avif | Bmp | Ico => &[Png, Jpeg, Webp, Heic, Tiff, Avif, Bmp, Pdf],
+        Raw | Psd | Jxl => &[Jpeg, Png, Heic, Tiff, Webp, Avif, Pdf],
+        Gif => &[Mp4, Png, Jpeg, Webp, Webm, Heic, Tiff, Pdf],
+        Svg => &[Png, Jpeg, Pdf, Webp, Ico, Heic, Tiff, Avif],
         Srt => &[Vtt, Txt],
         Vtt => &[Srt, Txt],
         Zip => &[TarGz, Tar],
         Tar => &[Zip, TarGz],
         TarGz => &[Zip, Tar],
-        Rar => &[Zip, TarGz, Tar],
-        Md => &[Html, Docx, Txt, Rtf],
-        Docx => &[Rtf, Txt, Html, Odt, Doc],
-        Rtf => &[Docx, Txt, Html, Odt, Doc],
-        Txt => &[Docx, Rtf, Html, Md],
-        Html => &[Docx, Txt, Rtf, Odt],
-        Doc => &[Docx, Rtf, Txt, Html, Odt],
-        Odt => &[Docx, Rtf, Txt, Html, Doc],
-        Pdf => &[Png, Jpeg, Txt],
+        TarXz | TarBz2 | SevenZ | Rar => &[Zip, TarGz, Tar],
+        Pdf => &[Docx, Jpeg, Png, Txt, Rtf],
+        Md => &[Pdf, Html, Docx, Txt, Rtf],
+        Docx => &[Pdf, Txt, Rtf, Html, Odt, Doc],
+        Doc | Odt | Rtf => &[Pdf, Docx, Txt, Html, Rtf, Odt, Doc],
+        Txt => &[Pdf, Docx, Rtf, Html, Md],
+        Html => &[Pdf, Docx, Txt, Rtf, Odt],
+        Epub => &[Pdf, Docx, Txt, Rtf],
+        Pptx | Ppt => &[Pdf],
+        Xlsx => &[Pdf, Csv, Tsv, Html],
+        Xls | Ods => &[Xlsx, Pdf, Csv, Tsv],
+        Csv => &[Xlsx, Pdf, Tsv],
+        Tsv => &[Csv, Xlsx, Pdf],
+        Mp4 => &[Mp3, Mov, Gif, M4a, Webm, Mkv, Wav],
+        Mov => &[Mp4, Gif, Mp3, M4a, Webm, Mkv, Wav],
+        M4v | Mkv | Webm | Avi | Wmv | Mpeg | Flv | ThreeGp => VIDEO,
+        Mp3 | M4a | Wav | Flac | Aiff | Aac | Ogg | Opus | Wma => AUDIO,
         _ => &[],
     }
 }
@@ -63,8 +74,14 @@ mod tests {
     #[test]
     fn unsupported_inputs_get_nothing() {
         let engine = Engine::new();
-        assert!(engine.outputs_for(Format::Mp4).is_empty());
         assert!(engine.outputs_for(Format::Pages).is_empty());
+        // PPTX needs PowerPoint; never anything but PDF
+        assert!(
+            engine
+                .outputs_for(Format::Pptx)
+                .iter()
+                .all(|to| *to == Format::Pdf)
+        );
     }
 
     #[test]

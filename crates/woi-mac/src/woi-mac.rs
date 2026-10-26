@@ -31,6 +31,17 @@ pub struct ModifierState {
     pub option: bool,
 }
 
+impl ModifierState {
+    pub fn is_down(self, modifier: Modifier) -> bool {
+        match modifier {
+            Modifier::Shift => self.shift,
+            Modifier::Command => self.command,
+            Modifier::Control => self.control,
+            Modifier::Option => self.option,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Modifier {
     Shift,
@@ -65,6 +76,8 @@ mod actions;
 pub use actions::*;
 mod glass;
 pub use glass::*;
+mod motion;
+pub use motion::DISMISS_MS;
 
 const SHIFT_MASK: u64 = 1 << 17;
 const CONTROL_MASK: u64 = 1 << 18;
@@ -175,6 +188,9 @@ pub enum DragEvent {
         modifier: Modifier,
         cursor: ScreenPoint,
     },
+    ModifierReleased {
+        modifier: Modifier,
+    },
     Ended {
         cursor: ScreenPoint,
     },
@@ -185,6 +201,7 @@ enum State {
     Armed {
         baseline_count: i64,
         baseline_cursor: ScreenPoint,
+        empty_reads: u32,
     },
     Dragging {
         previous: ModifierState,
@@ -198,7 +215,12 @@ pub struct DragTracker {
     state: State,
 }
 
-const DRAG_START_DISTANCE: f64 = 3.0;
+/// Any movement counts once the source app has started a drag session.
+const DRAG_START_DISTANCE: f64 = 1.0;
+/// The pasteboard's change count can tick before the source has written the
+/// file URLs; keep re-reading for ~250 ms (4 ms polls) before deciding the
+/// drag carries no files.
+const EMPTY_READ_RETRIES: u32 = 60;
 const MODIFIER_ORDER: [Modifier; 4] = [
     Modifier::Shift,
     Modifier::Command,
@@ -222,6 +244,7 @@ impl DragTracker {
         self.state = State::Armed {
             baseline_count: sample.drag_pasteboard_change_count,
             baseline_cursor: sample.cursor,
+            empty_reads: 0,
         };
     }
 
@@ -239,6 +262,7 @@ impl DragTracker {
             State::Armed {
                 baseline_count,
                 baseline_cursor,
+                empty_reads,
             } => {
                 if !sample.primary_button_down {
                     self.state = State::Idle;
@@ -251,16 +275,30 @@ impl DragTracker {
                 {
                     let files = read_files();
                     if files.is_empty() {
-                        self.state = State::Ignored;
+                        *empty_reads += 1;
+                        if *empty_reads > EMPTY_READ_RETRIES {
+                            self.state = State::Ignored;
+                        }
                         Vec::new()
                     } else {
                         self.state = State::Dragging {
                             previous: sample.modifiers,
                         };
-                        vec![DragEvent::Started {
+                        let mut events = vec![DragEvent::Started {
                             files,
                             cursor: sample.cursor,
-                        }]
+                        }];
+                        // a wheel modifier already down (pressed before or
+                        // while the drag began) opens the wheel right away
+                        for modifier in MODIFIER_ORDER {
+                            if sample.modifiers.is_down(modifier) {
+                                events.push(DragEvent::ModifierPressed {
+                                    modifier,
+                                    cursor: sample.cursor,
+                                });
+                            }
+                        }
+                        events
                     }
                 } else {
                     Vec::new()
@@ -275,17 +313,17 @@ impl DragTracker {
                 }
                 let mut events = Vec::new();
                 for modifier in MODIFIER_ORDER {
-                    let (now, was) = match modifier {
-                        Modifier::Shift => (sample.modifiers.shift, previous.shift),
-                        Modifier::Command => (sample.modifiers.command, previous.command),
-                        Modifier::Control => (sample.modifiers.control, previous.control),
-                        Modifier::Option => (sample.modifiers.option, previous.option),
-                    };
+                    let (now, was) = (
+                        sample.modifiers.is_down(modifier),
+                        previous.is_down(modifier),
+                    );
                     if now && !was {
                         events.push(DragEvent::ModifierPressed {
                             modifier,
                             cursor: sample.cursor,
                         });
+                    } else if was && !now {
+                        events.push(DragEvent::ModifierReleased { modifier });
                     }
                 }
                 *previous = sample.modifiers;
@@ -709,11 +747,13 @@ mod tests {
     fn drag_without_files_becomes_ignored() {
         let mut tracker = DragTracker::new();
         tracker.arm(&drag_sample(true, 5, 0.0, 0.0, ModifierState::default()));
-        let events = tracker.update(
-            &drag_sample(true, 6, 50.0, 0.0, ModifierState::default()),
-            no_files,
-        );
-        assert!(events.is_empty());
+        for _ in 0..=EMPTY_READ_RETRIES {
+            let events = tracker.update(
+                &drag_sample(true, 6, 50.0, 0.0, ModifierState::default()),
+                no_files,
+            );
+            assert!(events.is_empty());
+        }
         assert!(
             tracker
                 .update(
@@ -734,27 +774,27 @@ mod tests {
     }
 
     #[test]
-    fn sub_3pt_jitter_does_not_start() {
+    fn one_pixel_starts() {
         let mut tracker = DragTracker::new();
         tracker.arm(&drag_sample(true, 5, 0.0, 0.0, ModifierState::default()));
         assert!(
             tracker
                 .update(
-                    &drag_sample(true, 6, 2.0, 0.0, ModifierState::default()),
+                    &drag_sample(true, 6, 0.5, 0.0, ModifierState::default()),
                     files
                 )
                 .is_empty()
         );
         assert!(tracker.is_armed());
         let events = tracker.update(
-            &drag_sample(true, 6, 4.0, 0.0, ModifierState::default()),
+            &drag_sample(true, 6, 1.0, 0.0, ModifierState::default()),
             files,
         );
         assert!(matches!(events.as_slice(), [DragEvent::Started { .. }]));
     }
 
     #[test]
-    fn shift_held_at_start_never_emits() {
+    fn shift_held_at_start_opens_once() {
         let mut tracker = DragTracker::new();
         let mods = ModifierState {
             shift: true,
@@ -762,12 +802,33 @@ mod tests {
         };
         tracker.arm(&drag_sample(true, 5, 0.0, 0.0, mods));
         let events = tracker.update(&drag_sample(true, 6, 50.0, 0.0, mods), files);
-        assert!(matches!(events.as_slice(), [DragEvent::Started { .. }]));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                DragEvent::Started { .. },
+                DragEvent::ModifierPressed {
+                    modifier: Modifier::Shift,
+                    ..
+                }
+            ]
+        ));
         assert!(
             tracker
                 .update(&drag_sample(true, 6, 60.0, 0.0, mods), files)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn files_written_late_still_start() {
+        let mut tracker = DragTracker::new();
+        tracker.arm(&drag_sample(true, 5, 0.0, 0.0, ModifierState::default()));
+        let sample = drag_sample(true, 6, 10.0, 0.0, ModifierState::default());
+        for _ in 0..5 {
+            assert!(tracker.update(&sample, Vec::new).is_empty());
+        }
+        let events = tracker.update(&sample, files);
+        assert!(matches!(events.as_slice(), [DragEvent::Started { .. }]));
     }
 
     #[test]
@@ -827,15 +888,16 @@ mod tests {
                 ..
             }]
         ));
-        // release edge: no event
-        assert!(
-            tracker
-                .update(
-                    &drag_sample(true, 6, 60.0, 0.0, ModifierState::default()),
-                    files
-                )
-                .is_empty()
+        let events = tracker.update(
+            &drag_sample(true, 6, 60.0, 0.0, ModifierState::default()),
+            files,
         );
+        assert!(matches!(
+            events.as_slice(),
+            [DragEvent::ModifierReleased {
+                modifier: Modifier::Shift
+            }]
+        ));
     }
 
     #[test]

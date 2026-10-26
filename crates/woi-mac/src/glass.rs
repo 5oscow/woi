@@ -48,6 +48,14 @@ impl GlassBackdrop {
                 } else {
                     log::warn!("glass: setCornerRadius: missing");
                 }
+                // NSGlassEffectView.Style: 0 regular (adapts its brightness to
+                // the backdrop, visibly brightening a second or two after
+                // showing), 1 clear (the owner's pick)
+                let regular = std::env::var("WOI_GLASS_STYLE").as_deref() == Ok("regular");
+                let has_style: bool = msg_send![&*view, respondsToSelector: objc2::sel!(setStyle:)];
+                if has_style {
+                    let () = msg_send![&*view, setStyle: if regular { 0isize } else { 1isize }];
+                }
                 view
             };
             view.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::empty());

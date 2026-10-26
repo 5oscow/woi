@@ -14,8 +14,20 @@ pub const HUD_WIDTH: f32 = 320.0;
 pub const HUD_HEIGHT: f32 = 88.0;
 const PILL_WIDTH: f32 = 300.0;
 const PILL_HEIGHT: f32 = 64.0;
+/// Capsule corner radius shared by the glass backdrop and the tinted pill.
+pub const GLASS_RADIUS: f32 = PILL_HEIGHT / 2.0;
 const ENTRY_MS: f32 = 160.0;
 const EXIT_MS: f32 = 120.0;
+
+/// The pill's rect in window-local top-left points (the glass backdrop's frame).
+pub fn pill_rect() -> woi_mac::ScreenRect {
+    woi_mac::ScreenRect {
+        x: ((HUD_WIDTH - PILL_WIDTH) / 2.0) as f64,
+        y: ((HUD_HEIGHT - PILL_HEIGHT) / 2.0) as f64,
+        width: PILL_WIDTH as f64,
+        height: PILL_HEIGHT as f64,
+    }
+}
 
 pub struct HudView {
     controller: Rc<RefCell<Controller>>,
@@ -225,17 +237,11 @@ impl Render for HudView {
             window.request_animation_frame();
         }
         if let Some(glass) = &self.glass {
-            let rise = if self.glass_fade { 0.0 } else { rise };
-            glass.set_frame(
-                woi_mac::ScreenRect {
-                    x: ((HUD_WIDTH - PILL_WIDTH) / 2.0) as f64,
-                    y: ((HUD_HEIGHT - PILL_HEIGHT) / 2.0 + rise) as f64,
-                    width: PILL_WIDTH as f64,
-                    height: PILL_HEIGHT as f64,
-                },
-                32.0,
-                opacity,
-            );
+            let mut rect = pill_rect();
+            if !self.glass_fade {
+                rect.y += rise as f64;
+            }
+            glass.set_frame(rect, GLASS_RADIUS as f64, opacity);
         }
 
         let ink = theme::ink(matches!(
@@ -313,7 +319,9 @@ impl Render for HudView {
                     .top(px((HUD_HEIGHT - PILL_HEIGHT) / 2.0 + rise))
                     .w(px(PILL_WIDTH))
                     .h(px(PILL_HEIGHT))
-                    .rounded(px(22.0))
+                    // same capsule as the glass under it, so the tint covers
+                    // the whole pill (no clear-glass rim at the ends)
+                    .rounded(px(GLASS_RADIUS))
                     .border_1()
                     .border_color(color(ink, 0.14))
                     .bg(color(ink, 0.10))

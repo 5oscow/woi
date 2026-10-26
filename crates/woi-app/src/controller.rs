@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use woi_core::Format;
+use woi_core::{Format, Tool};
 use woi_mac::{Modifier, ScreenPoint};
 
-use crate::theme::DROP_GRACE_MS;
+use crate::theme::{DROP_GRACE_MS, TAP_MS};
 use crate::wheel::{FileAction, Slice, SliceId, Wheel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,16 +17,20 @@ pub enum WheelKind {
     Actions,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum Input {
     DragStarted {
         files: Vec<PathBuf>,
-        cursor: ScreenPoint,
     },
     ModifierPressed {
         modifier: Modifier,
         cursor: ScreenPoint,
+    },
+    /// `held`: time since the matching press (`Duration::MAX` if it was
+    /// already down when the drag started).
+    ModifierReleased {
+        modifier: Modifier,
+        held: Duration,
     },
     DragEnded,
     PointerMoved {
@@ -103,6 +107,8 @@ pub enum HideReason {
     Drop,
     Cancel,
     GraceExpired,
+    /// The wheel's modifier was held, then released.
+    Released,
 }
 
 /// Routes controller effects: view-local ones via `notify`/`begin_close`,
@@ -145,6 +151,13 @@ pub enum Effect {
         to: Format,
         first_job: JobId,
     },
+    /// One job when `tool.combines()`, else one per file (ids from
+    /// `first_job`).
+    RunTool {
+        files: Vec<PathBuf>,
+        tool: Tool,
+        first_job: JobId,
+    },
     RunAction {
         action: FileAction,
         files: Vec<PathBuf>,
@@ -166,8 +179,38 @@ pub enum Effect {
 }
 
 type OutputsFor = Arc<dyn Fn(Format) -> Vec<Format> + Send + Sync>;
+type ToolsFor = Arc<dyn Fn(&[PathBuf]) -> Vec<Tool> + Send + Sync>;
 
-#[allow(dead_code)]
+/// What a job set is doing, for HUD wording.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Task {
+    Convert(Format),
+    Tool(Tool),
+}
+
+impl Task {
+    fn progress(self, subject: &str) -> String {
+        match self {
+            Task::Convert(to) => format!("Converting {subject} to {}", to.label()),
+            Task::Tool(tool) => format!("{} {subject}", tool.progress()),
+        }
+    }
+
+    fn past(self) -> &'static str {
+        match self {
+            Task::Convert(_) => "Converted",
+            Task::Tool(tool) => tool.past(),
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Task::Convert(_) => "convert",
+            Task::Tool(tool) => tool.verb(),
+        }
+    }
+}
+
 struct Open {
     kind: WheelKind,
     wheel: Wheel,
@@ -185,12 +228,13 @@ struct JobSet {
     fractions: Vec<f32>,
     outputs: Vec<PathBuf>,
     failures: Vec<String>,
-    to: Format,
+    task: Task,
     names: Vec<String>,
 }
 
 pub struct Controller {
     outputs_for: OutputsFor,
+    tools_for: ToolsFor,
     open: Option<Open>,
     pending_job: JobId,
     hud: Option<HudState>,
@@ -204,6 +248,7 @@ impl Controller {
     pub fn new(outputs_for: OutputsFor) -> Self {
         Controller {
             outputs_for,
+            tools_for: Arc::new(|_| Vec::new()),
             open: None,
             pending_job: 0,
             hud: None,
@@ -214,6 +259,12 @@ impl Controller {
         }
     }
 
+    /// Source of the Tools wheel (none by default).
+    pub fn with_tools(mut self, tools_for: ToolsFor) -> Self {
+        self.tools_for = tools_for;
+        self
+    }
+
     pub fn wheel(&self) -> Option<&Wheel> {
         self.open.as_ref().map(|open| &open.wheel)
     }
@@ -222,35 +273,34 @@ impl Controller {
         self.open.as_ref().and_then(|open| open.hover)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.open.is_some()
-    }
-
-    #[allow(dead_code)]
-    pub fn is_grace(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.grace_started)
     }
 
     pub fn hud(&self) -> Option<&HudState> {
         self.hud.as_ref()
     }
 
-    /// Next job id for correlating `RunConvert` spawn -> `JobFinished`.
-    #[allow(dead_code)]
-    pub fn next_job(&mut self) -> JobId {
-        self.pending_job += 1;
-        self.pending_job
-    }
-
     fn build_wheel(&self, kind: WheelKind, files: &[PathBuf]) -> Wheel {
         match kind {
-            WheelKind::Tools => Wheel {
-                kind,
-                slices: Vec::new(),
-                empty_reason: Some("Tools are coming soon"),
-                subject: subject(files),
-            },
+            WheelKind::Tools => {
+                let tools = (self.tools_for)(files);
+                Wheel {
+                    kind,
+                    slices: tools
+                        .iter()
+                        .take(crate::theme::MAX_SLICES)
+                        .map(|tool| Slice {
+                            id: SliceId::Tool(*tool),
+                            label: tool.label().into(),
+                            enabled: true,
+                        })
+                        .collect(),
+                    empty_reason: tools.is_empty().then_some("No tools for these files"),
+                    subject: subject(files),
+                }
+            }
             WheelKind::Actions => Wheel {
                 kind,
                 slices: FileAction::ALL
@@ -312,34 +362,55 @@ impl Controller {
                     grace_started: false,
                     shown: false,
                 });
+                // draw the Convert wheel now, while hidden, so Shift only has
+                // to start the open motion
+                effects.push(Effect::UpdateWheel);
                 effects
             }
             Input::ModifierPressed { modifier, cursor } => {
-                let Some(open) = self.open.as_mut() else {
+                let Some(kind) = wheel_kind(modifier) else {
                     return Vec::new();
                 };
-                let kind = match modifier {
-                    Modifier::Shift => WheelKind::Convert,
-                    Modifier::Command => WheelKind::Tools,
-                    Modifier::Control => WheelKind::Actions,
-                    Modifier::Option => return Vec::new(),
+                let Some(open) = self.open.take() else {
+                    return Vec::new();
                 };
                 if open.kind == kind && open.shown {
+                    self.open = Some(open);
                     return Vec::new();
                 }
-                open.kind = kind;
-                open.hover = None;
-                open.grace_started = false;
-                let files = open.files.clone();
+                // the Convert wheel is prebuilt at drag start, off the
+                // modifier -> show path
+                let wheel = if open.kind == kind {
+                    open.wheel
+                } else {
+                    self.build_wheel(kind, &open.files)
+                };
                 self.open = Some(Open {
                     kind,
-                    wheel: self.build_wheel(kind, &files),
-                    files,
+                    wheel,
+                    files: open.files,
                     hover: None,
                     grace_started: false,
                     shown: true,
                 });
                 vec![Effect::ShowWheel { kind, cursor }, Effect::UpdateWheel]
+            }
+            Input::ModifierReleased { modifier, held } => {
+                // Files and wheel stay: pressing again reopens, and a drop
+                // landing during the close animation still counts.
+                match self.open.as_mut() {
+                    Some(open)
+                        if open.shown
+                            && wheel_kind(modifier) == Some(open.kind)
+                            && held >= Duration::from_millis(TAP_MS) =>
+                    {
+                        open.shown = false;
+                        vec![Effect::HideWheel {
+                            reason: HideReason::Released,
+                        }]
+                    }
+                    _ => Vec::new(),
+                }
             }
             Input::DragEnded => match self.open.as_mut() {
                 Some(open) if !open.grace_started => {
@@ -383,31 +454,7 @@ impl Controller {
                 };
                 match slice.map(|slice| &slice.id) {
                     Some(SliceId::Convert(format)) => {
-                        let first_job = self.pending_job + 1;
-                        self.pending_job += paths.len() as u64;
-                        self.hud_generation += 1;
-                        self.job_set = Some(JobSet {
-                            first_job,
-                            total: paths.len(),
-                            finished: 0,
-                            cancelled: 0,
-                            fractions: vec![0.0; paths.len()],
-                            outputs: Vec::new(),
-                            failures: Vec::new(),
-                            to: *format,
-                            names: paths
-                                .iter()
-                                .map(|path| {
-                                    path.file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "file".to_string())
-                                })
-                                .collect(),
-                        });
-                        self.hud = Some(HudState::Progress {
-                            label: progress_label(&paths, *format),
-                            fraction: 0.0,
-                        });
+                        let first_job = self.start_jobs(Task::Convert(*format), &paths);
                         vec![
                             Effect::HideWheel {
                                 reason: HideReason::Drop,
@@ -419,6 +466,23 @@ impl Controller {
                             Effect::RunConvert {
                                 files: paths,
                                 to: *format,
+                                first_job,
+                            },
+                        ]
+                    }
+                    Some(SliceId::Tool(tool)) => {
+                        let first_job = self.start_jobs(Task::Tool(*tool), &paths);
+                        vec![
+                            Effect::HideWheel {
+                                reason: HideReason::Drop,
+                            },
+                            Effect::StartProgressTimer {
+                                generation: self.hud_generation,
+                                duration: Duration::from_millis(250),
+                            },
+                            Effect::RunTool {
+                                files: paths,
+                                tool: *tool,
                                 first_job,
                             },
                         ]
@@ -507,6 +571,37 @@ impl Controller {
         }
     }
 
+    /// Open a job set for `paths` (one job per file, or one in all for a
+    /// combining tool) with its progress HUD state; returns the first job id.
+    fn start_jobs(&mut self, task: Task, paths: &[PathBuf]) -> JobId {
+        let combined = matches!(task, Task::Tool(tool) if tool.combines());
+        let names: Vec<String> = match paths {
+            [_, _, ..] if combined => vec![format!("{} files", paths.len())],
+            _ => paths.iter().map(|path| file_name(path)).collect(),
+        };
+        let total = names.len();
+        let first_job = self.pending_job + 1;
+        self.pending_job += total as u64;
+        self.hud_generation += 1;
+        let set = JobSet {
+            first_job,
+            total,
+            finished: 0,
+            cancelled: 0,
+            fractions: vec![0.0; total],
+            outputs: Vec::new(),
+            failures: Vec::new(),
+            task,
+            names,
+        };
+        self.hud = Some(HudState::Progress {
+            label: progress_label_for(&set),
+            fraction: 0.0,
+        });
+        self.job_set = Some(set);
+        first_job
+    }
+
     fn finish_job(&mut self, job: JobId, result: Result<PathBuf, String>) -> Vec<Effect> {
         let Some(set) = self.job_set.as_mut() else {
             return Vec::new();
@@ -549,7 +644,7 @@ impl Controller {
             fractions: Vec::new(),
             outputs: Vec::new(),
             failures: Vec::new(),
-            to: Format::Png,
+            task: Task::Convert(Format::Png),
             names: Vec::new(),
         });
         if set.cancelled == set.total {
@@ -566,7 +661,7 @@ impl Controller {
                 )
             } else {
                 (
-                    format!("Converted {} files", set.total),
+                    format!("{} {} files", set.task.past(), set.total),
                     "Click to show in Finder".to_string(),
                 )
             };
@@ -580,9 +675,9 @@ impl Controller {
             )
         } else if ok == 0 {
             let title = if set.total == 1 {
-                format!("Couldn't convert {}", set.names[0])
+                format!("Couldn't {} {}", set.task.verb(), set.names[0])
             } else {
-                format!("Couldn't convert {} files", set.total)
+                format!("Couldn't {} {} files", set.task.verb(), set.total)
             };
             (
                 HudState::Error {
@@ -594,7 +689,7 @@ impl Controller {
         } else {
             (
                 HudState::Warning {
-                    title: format!("Converted {} of {}", ok, set.total),
+                    title: format!("{} {} of {}", set.task.past(), ok, set.total),
                     subtitle: set
                         .failures
                         .first()
@@ -729,25 +824,26 @@ impl Controller {
     }
 }
 
+fn wheel_kind(modifier: Modifier) -> Option<WheelKind> {
+    match modifier {
+        Modifier::Shift => Some(WheelKind::Convert),
+        Modifier::Command => Some(WheelKind::Tools),
+        Modifier::Control => Some(WheelKind::Actions),
+        Modifier::Option => None,
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string())
 }
 
-fn progress_label(files: &[PathBuf], to: Format) -> String {
-    if files.len() == 1 {
-        format!("Converting {} to {}", file_name(&files[0]), to.label())
-    } else {
-        format!("Converting {} files to {}", files.len(), to.label())
-    }
-}
-
 fn progress_label_for(set: &JobSet) -> String {
     if set.total == 1 {
-        format!("Converting {} to {}", set.names[0], set.to.label())
+        set.task.progress(&set.names[0])
     } else {
-        format!("Converting {} files to {}", set.total, set.to.label())
+        set.task.progress(&format!("{} files", set.total))
     }
 }
 
@@ -770,25 +866,28 @@ fn subject(files: &[PathBuf]) -> gpui::SharedString {
     }
 }
 
+/// Targets every dragged file supports. Formats come from the file name
+/// when it has a known extension (no disk access); otherwise from a sniff.
 fn convert_targets(outputs_for: &OutputsFor, files: &[PathBuf]) -> Vec<Format> {
-    let mut targets: Option<Vec<Format>> = None;
+    let mut formats: Vec<Format> = Vec::new();
     for file in files {
-        let Some(format) = woi_core::detect(file) else {
+        let Some(format) = woi_core::format_from_name(file).or_else(|| woi_core::detect(file))
+        else {
             return Vec::new();
         };
-        let outputs = outputs_for(format);
-        targets = Some(match targets {
-            None => outputs,
-            Some(previous) => previous
-                .into_iter()
-                .filter(|format| outputs.contains(format))
-                .collect(),
-        });
-        if targets.as_ref().is_some_and(Vec::is_empty) {
-            return Vec::new();
+        if !formats.contains(&format) {
+            formats.push(format);
         }
     }
-    targets.unwrap_or_default()
+    let Some((first, rest)) = formats.split_first() else {
+        return Vec::new();
+    };
+    let mut targets = outputs_for(*first);
+    for format in rest {
+        let outputs = outputs_for(*format);
+        targets.retain(|target| outputs.contains(target));
+    }
+    targets
 }
 
 #[cfg(test)]
@@ -815,14 +914,98 @@ mod tests {
     }
 
     fn start(controller: &mut Controller) {
-        controller.update(Input::DragStarted {
-            files: vec![jpg()],
-            cursor: ScreenPoint { x: 100.0, y: 100.0 },
-        });
+        controller.update(Input::DragStarted { files: vec![jpg()] });
         controller.update(Input::ModifierPressed {
             modifier: Modifier::Shift,
             cursor: ScreenPoint { x: 100.0, y: 100.0 },
         });
+    }
+
+    fn release(modifier: Modifier, held_ms: u64) -> Input {
+        Input::ModifierReleased {
+            modifier,
+            held: Duration::from_millis(held_ms),
+        }
+    }
+
+    #[test]
+    fn hold_then_release_closes_and_repress_reopens() {
+        let mut controller = controller();
+        start(&mut controller);
+        assert_eq!(
+            controller.update(release(Modifier::Shift, 600)),
+            vec![Effect::HideWheel {
+                reason: HideReason::Released
+            }]
+        );
+        // the wheel content stays for the close animation and a re-press
+        assert!(controller.wheel().is_some());
+        let effects = controller.update(Input::ModifierPressed {
+            modifier: Modifier::Shift,
+            cursor: ScreenPoint::default(),
+        });
+        assert!(matches!(
+            effects[0],
+            Effect::ShowWheel {
+                kind: WheelKind::Convert,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tap_keeps_wheel_open() {
+        let mut controller = controller();
+        start(&mut controller);
+        assert!(controller.update(release(Modifier::Shift, 60)).is_empty());
+        // still shown: pressing again does not re-show it
+        assert!(
+            controller
+                .update(Input::ModifierPressed {
+                    modifier: Modifier::Shift,
+                    cursor: ScreenPoint::default(),
+                })
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn releasing_another_modifier_is_ignored() {
+        let mut controller = controller();
+        start(&mut controller);
+        assert!(
+            controller
+                .update(release(Modifier::Control, 600))
+                .is_empty()
+        );
+        assert!(controller.update(release(Modifier::Option, 600)).is_empty());
+    }
+
+    #[test]
+    fn drop_during_release_close_still_converts() {
+        let mut controller = controller();
+        start(&mut controller);
+        controller.update(release(Modifier::Shift, 600));
+        let effects = controller.update(Input::Dropped {
+            paths: vec![jpg()],
+            offset: (0.0, -101.0),
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunConvert { .. }))
+        );
+    }
+
+    #[test]
+    fn release_when_never_shown_is_ignored() {
+        let mut controller = controller();
+        controller.update(Input::DragStarted { files: vec![jpg()] });
+        assert!(
+            controller
+                .update(release(Modifier::Shift, u64::MAX))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -838,10 +1021,7 @@ mod tests {
     #[test]
     fn shift_opens_convert() {
         let mut controller = controller();
-        controller.update(Input::DragStarted {
-            files: vec![jpg()],
-            cursor: ScreenPoint::default(),
-        });
+        controller.update(Input::DragStarted { files: vec![jpg()] });
         let effects = controller.update(Input::ModifierPressed {
             modifier: Modifier::Shift,
             cursor: ScreenPoint { x: 50.0, y: 60.0 },
@@ -1098,7 +1278,6 @@ mod tests {
         start(&mut controller);
         controller.update(Input::DragStarted {
             files: vec![touch("b.png")],
-            cursor: ScreenPoint::default(),
         });
         assert!(controller.wheel().unwrap().subject.ends_with("b.png"));
     }
@@ -1106,17 +1285,138 @@ mod tests {
     #[test]
     fn tools_wheel_empty_reason() {
         let mut controller = controller();
-        controller.update(Input::DragStarted {
-            files: vec![jpg()],
-            cursor: ScreenPoint::default(),
-        });
+        controller.update(Input::DragStarted { files: vec![jpg()] });
         controller.update(Input::ModifierPressed {
             modifier: Modifier::Command,
             cursor: ScreenPoint::default(),
         });
         let wheel = controller.wheel().unwrap();
         assert!(wheel.slices.is_empty());
-        assert_eq!(wheel.empty_reason, Some("Tools are coming soon"));
+        assert_eq!(wheel.empty_reason, Some("No tools for these files"));
+    }
+
+    fn tools_controller() -> Controller {
+        controller().with_tools(Arc::new(|files: &[PathBuf]| {
+            if files.len() > 1 {
+                vec![Tool::MergePdfs, Tool::Compress]
+            } else {
+                vec![Tool::Compress, Tool::RotateRight]
+            }
+        }))
+    }
+
+    fn progress_label(controller: &Controller) -> String {
+        match controller.hud() {
+            Some(HudState::Progress { label, .. }) => label.clone(),
+            other => panic!("expected progress, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_drop_runs_one_job_per_file() {
+        let mut controller = tools_controller();
+        controller.update(Input::DragStarted { files: vec![jpg()] });
+        controller.update(Input::ModifierPressed {
+            modifier: Modifier::Command,
+            cursor: ScreenPoint::default(),
+        });
+        let wheel = controller.wheel().unwrap();
+        assert_eq!(
+            wheel
+                .slices
+                .iter()
+                .map(|slice| slice.id.clone())
+                .collect::<Vec<_>>(),
+            [
+                SliceId::Tool(Tool::Compress),
+                SliceId::Tool(Tool::RotateRight)
+            ]
+        );
+        assert_eq!(wheel.slices[0].label, "Compress");
+        let (a, b) = (touch("tool-a.jpg"), touch("tool-b.jpg"));
+        let effects = controller.update(Input::Dropped {
+            paths: vec![a.clone(), b.clone()],
+            offset: (0.0, -101.0),
+        });
+        assert!(effects.contains(&Effect::RunTool {
+            files: vec![a, b],
+            tool: Tool::Compress,
+            first_job: 1,
+        }));
+        assert_eq!(progress_label(&controller), "Compressing 2 files");
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(touch("tool-a compressed.jpg")),
+        });
+        controller.update(Input::JobFinished {
+            job: 2,
+            result: Err("already as small as it gets".into()),
+        });
+        match controller.hud() {
+            Some(HudState::Warning {
+                title, subtitle, ..
+            }) => {
+                assert_eq!(title, "Compressed 1 of 2");
+                assert_eq!(subtitle, "already as small as it gets");
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn combining_tool_is_one_job() {
+        let mut controller = tools_controller();
+        let files = vec![touch("one.pdf"), touch("two.pdf")];
+        controller.update(Input::DragStarted {
+            files: files.clone(),
+        });
+        controller.update(Input::ModifierPressed {
+            modifier: Modifier::Command,
+            cursor: ScreenPoint::default(),
+        });
+        let effects = controller.update(Input::Dropped {
+            paths: files.clone(),
+            offset: (0.0, -101.0),
+        });
+        assert!(effects.contains(&Effect::RunTool {
+            files,
+            tool: Tool::MergePdfs,
+            first_job: 1,
+        }));
+        assert_eq!(progress_label(&controller), "Merging 2 files");
+        controller.update(Input::JobFinished {
+            job: 1,
+            result: Ok(PathBuf::from("/tmp/one merged.pdf")),
+        });
+        match controller.hud() {
+            Some(HudState::Success { title, .. }) => assert_eq!(title, "Saved one merged.pdf"),
+            other => panic!("expected success, got {other:?}"),
+        }
+        // the next job set starts after the single merge job
+        controller.update(Input::DragStarted { files: vec![jpg()] });
+        controller.update(Input::ModifierPressed {
+            modifier: Modifier::Command,
+            cursor: ScreenPoint::default(),
+        });
+        let effects = controller.update(Input::Dropped {
+            paths: vec![jpg()],
+            offset: (0.0, -101.0),
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunTool { first_job: 2, .. }))
+        );
+        controller.update(Input::JobFinished {
+            job: 2,
+            result: Err("decode failed".into()),
+        });
+        match controller.hud() {
+            Some(HudState::Error { title, .. }) => {
+                assert!(title.starts_with("Couldn't compress "), "{title}")
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1124,7 +1424,6 @@ mod tests {
         let mut controller = controller();
         controller.update(Input::DragStarted {
             files: vec![jpg(), touch("b.png")],
-            cursor: ScreenPoint::default(),
         });
         controller.update(Input::ModifierPressed {
             modifier: Modifier::Shift,
@@ -1183,7 +1482,6 @@ mod hud_tests {
     fn open_and_drop(controller: &mut Controller, files: Vec<PathBuf>) -> Vec<Effect> {
         controller.update(Input::DragStarted {
             files: files.clone(),
-            cursor: ScreenPoint::default(),
         });
         controller.update(Input::ModifierPressed {
             modifier: Modifier::Shift,
@@ -1310,7 +1608,6 @@ mod hud_tests {
         open_and_drop(&mut controller, vec![touch("a.jpg")]);
         let effects = controller.update(Input::DragStarted {
             files: vec![touch("b.jpg")],
-            cursor: ScreenPoint::default(),
         });
         assert!(effects.contains(&Effect::HideHud));
         assert!(controller.hud().is_none());

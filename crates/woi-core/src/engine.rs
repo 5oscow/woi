@@ -68,6 +68,11 @@ impl Engine {
             Arc::new(crate::document::TextutilBackend::new()),
             Arc::new(crate::document::MarkdownBackend::new()),
             Arc::new(crate::pdf::PdfBackend),
+            Arc::new(crate::typeset::TypesetBackend::new()),
+            Arc::new(crate::sheet::SheetBackend),
+            Arc::new(crate::epub::EpubBackend::new()),
+            Arc::new(crate::slides::PowerPointBackend::new()),
+            Arc::new(crate::media::MediaBackend::new()),
         ])
     }
 
@@ -104,7 +109,7 @@ impl Engine {
             .copied()
             .filter(|to| *to != input && self.can_convert(input, *to))
             .collect();
-        for to in Format::ALL {
+        for &to in Format::ALL {
             if to != input && !outputs.contains(&to) && self.can_convert(input, to) {
                 outputs.push(to);
             }
@@ -120,12 +125,21 @@ impl Engine {
     /// Run a job on its own OS thread. Concurrency is capped at
     /// `available_parallelism`; extra jobs wait for a permit.
     pub fn spawn(self: &Arc<Engine>, job: Job) -> JobHandle {
+        self.spawn_work(move |engine, ctl| engine.execute(&job, ctl))
+    }
+
+    /// Run `work` on its own thread under the engine's concurrency cap,
+    /// reporting its result as the job's terminal message.
+    pub(crate) fn spawn_work(
+        self: &Arc<Engine>,
+        work: impl FnOnce(&Engine, &Control) -> Result<PathBuf, Error> + Send + 'static,
+    ) -> JobHandle {
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let engine = Arc::clone(self);
             let cancel = Arc::clone(&cancel);
-            move || engine.run(job, tx, cancel)
+            move || engine.run(work, tx, cancel)
         });
         JobHandle {
             progress: rx,
@@ -134,7 +148,12 @@ impl Engine {
         }
     }
 
-    fn run(&self, job: Job, tx: async_channel::Sender<Progress>, cancel: Arc<AtomicBool>) {
+    fn run(
+        &self,
+        work: impl FnOnce(&Engine, &Control) -> Result<PathBuf, Error>,
+        tx: async_channel::Sender<Progress>,
+        cancel: Arc<AtomicBool>,
+    ) {
         if let Err(error) = self.permit_tx.send_blocking(()) {
             log::error!("permit channel closed: {error}");
             if let Err(send_error) = tx.send_blocking(Progress::Failed("engine shut down".into())) {
@@ -142,7 +161,17 @@ impl Engine {
             }
             return;
         }
-        let result = catch_unwind(AssertUnwindSafe(|| self.execute(&job, &tx, &cancel)));
+        // backends use AppKit/PDFKit off the main thread: drain their
+        // autoreleased objects per job
+        let ctl = Control::new(Arc::clone(&cancel), tx.clone());
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            objc2::rc::autoreleasepool(|_| {
+                if ctl.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                work(self, &ctl)
+            })
+        }));
         if let Err(error) = self.permit_rx.try_recv() {
             log::warn!("permit release failed: {error}");
         }
@@ -157,15 +186,7 @@ impl Engine {
         }
     }
 
-    fn execute(
-        &self,
-        job: &Job,
-        tx: &async_channel::Sender<Progress>,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<PathBuf, Error> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
+    fn execute(&self, job: &Job, ctl: &Control) -> Result<PathBuf, Error> {
         let metadata = std::fs::metadata(&job.input).map_err(Error::Io)?;
         if !metadata.is_file() {
             return Err(Error::Backend("input is not a regular file".into()));
@@ -176,41 +197,64 @@ impl Engine {
             .iter()
             .find(|b| b.can_convert(from, job.to))
             .ok_or(Error::Unsupported)?;
-        let dir = job
-            .output_dir
-            .clone()
-            .or_else(|| job.input.parent().map(Path::to_path_buf))
+        let stem = output_stem(&job.input);
+        let ext = job.to.extension();
+        let (tmp, dir) =
+            self.write_beside(&job.input, job.output_dir.clone(), &stem, ext, ctl, |tmp| {
+                backend.convert(&job.input, from, job.to, tmp, ctl)
+            })?;
+        if tmp.is_dir() {
+            let kind = if job.to.category() == crate::format::Category::Spreadsheet {
+                "sheets"
+            } else {
+                "pages"
+            };
+            finalize_dir(&tmp, &format!("{stem} {kind}"), &dir)
+        } else {
+            link_unique(&tmp, &stem, ext, &dir)
+        }
+    }
+
+    /// Run `write` against a fresh temp path in `dir` (default: beside
+    /// `input`), retrying once in the fallback directory when the folder is
+    /// not writable. Returns the written temp path and the directory it is
+    /// in; on error or cancellation the temp path is removed.
+    pub(crate) fn write_beside(
+        &self,
+        input: &Path,
+        dir: Option<PathBuf>,
+        stem: &str,
+        ext: &str,
+        ctl: &Control,
+        write: impl Fn(&Path) -> Result<(), Error>,
+    ) -> Result<(PathBuf, PathBuf), Error> {
+        let mut dir = dir
+            .or_else(|| input.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&dir).map_err(Error::Io)?;
-        let tmp = self.unique_temp_path(&job.input, job.to.extension(), &dir);
-        let ctl = Control::new(Arc::clone(cancel), tx.clone());
-        let mut tmp = tmp;
-        let mut dir = dir;
-        let mut result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+        let mut tmp = self.unique_temp_path(stem, ext, &dir);
+        let mut result = std::fs::create_dir_all(&dir)
+            .map_err(Error::Io)
+            .and_then(|()| write(&tmp));
         if let Err(Error::Io(error)) = &result
             && error.kind() == std::io::ErrorKind::PermissionDenied
             && let Some(fallback) = self.fallback_dir()
         {
+            remove_path(&tmp);
             if let Err(error) = std::fs::create_dir_all(&fallback) {
-                log::warn!("fallback dir {}: {error}", fallback.display());
+                log::warn!("fallback dir unavailable: {error}");
             } else {
-                log::info!(
-                    "output fallback: {} -> {}",
-                    dir.display(),
-                    fallback.display()
-                );
-                tmp = self.unique_temp_path(&job.input, job.to.extension(), &fallback);
+                log::info!("output fallback to the downloads folder");
+                tmp = self.unique_temp_path(stem, ext, &fallback);
                 dir = fallback;
-                result = backend.convert(&job.input, from, job.to, &tmp, &ctl);
+                result = write(&tmp);
             }
         }
         match result {
-            Ok(()) if cancel.load(Ordering::Relaxed) => {
+            Ok(()) if ctl.is_cancelled() => {
                 remove_path(&tmp);
                 Err(Error::Cancelled)
             }
-            Ok(()) if tmp.is_dir() => finalize_dir_output(&tmp, &job.input, &dir),
-            Ok(()) => link_unique(&tmp, &job.input, job.to.extension(), &dir),
+            Ok(()) => Ok((tmp, dir)),
             Err(err) => {
                 remove_path(&tmp);
                 Err(err)
@@ -220,22 +264,28 @@ impl Engine {
 }
 
 /// Stem used for output names: `a.tar.gz` → `a`, everything else → file stem.
-fn output_stem(input: &Path) -> String {
+pub(crate) fn output_stem(input: &Path) -> String {
     let name = input
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
-    let stem = name
-        .strip_suffix(".tar.gz")
+    let stem = [".tar.gz", ".tar.xz", ".tar.bz2"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(s, _)| s));
     if stem.is_empty() { name } else { stem }.to_string()
 }
 
 fn output_candidate(stem: &str, ext: &str, dir: &Path, index: u32) -> PathBuf {
-    let name = if index == 0 {
-        format!("{stem}.{ext}")
+    let ext = if ext.is_empty() {
+        String::new()
     } else {
-        format!("{stem} {}.{ext}", index + 1)
+        format!(".{ext}")
+    };
+    let name = if index == 0 {
+        format!("{stem}{ext}")
+    } else {
+        format!("{stem} {}{ext}", index + 1)
     };
     dir.join(name)
 }
@@ -267,35 +317,33 @@ impl Engine {
 
     /// `.<stem>.<ext>.woi-part` in `dir`, made unique across concurrent jobs
     /// by a per-engine sequence number.
-    fn unique_temp_path(&self, input: &Path, ext: &str, dir: &Path) -> PathBuf {
-        let stem = output_stem(input);
+    pub(crate) fn unique_temp_path(&self, stem: &str, ext: &str, dir: &Path) -> PathBuf {
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         dir.join(format!(".{stem}.{ext}.{seq}.woi-part"))
     }
 }
 
-fn remove_path(path: &Path) {
+pub(crate) fn remove_path(path: &Path) {
     let result = if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
     };
     if let Err(error) = result {
-        log::warn!("could not remove temp path {}: {error}", path.display());
+        log::warn!("could not remove temp path: {error}");
     }
 }
 
-/// A backend may leave a directory at the temp path (e.g. multi-page PDF
-/// renders). Finalize it as `<stem> pages`, `<stem> pages 2`, … with the same
-/// no-clobber semantics as files: reserve by `create_dir`, then rename over
-/// our own empty placeholder.
-fn finalize_dir_output(tmp: &Path, input: &Path, dir: &Path) -> Result<PathBuf, Error> {
-    let stem = output_stem(input);
+/// A backend may leave a directory at the temp path (multi-page PDF renders,
+/// multi-sheet workbooks, extracted archives). Finalize it as `<base>`,
+/// `<base> 2`, … with the same no-clobber semantics as files: reserve by
+/// `create_dir`, then rename over our own empty placeholder.
+pub(crate) fn finalize_dir(tmp: &Path, base: &str, dir: &Path) -> Result<PathBuf, Error> {
     for index in 0.. {
         let name = if index == 0 {
-            format!("{stem} pages")
+            base.to_string()
         } else {
-            format!("{stem} pages {}", index + 1)
+            format!("{base} {}", index + 1)
         };
         let candidate = dir.join(name);
         match std::fs::create_dir(&candidate) {
@@ -320,17 +368,16 @@ fn finalize_dir_output(tmp: &Path, input: &Path, dir: &Path) -> Result<PathBuf, 
 /// Atomically move `tmp` to a unique final name. `link`+`unlink` gives
 /// no-clobber semantics: concurrent jobs racing for the same name each win a
 /// different slot.
-fn link_unique(tmp: &Path, input: &Path, ext: &str, dir: &Path) -> Result<PathBuf, Error> {
-    let stem = output_stem(input);
+pub(crate) fn link_unique(tmp: &Path, stem: &str, ext: &str, dir: &Path) -> Result<PathBuf, Error> {
     for index in 0.. {
-        let candidate = output_candidate(&stem, ext, dir, index);
+        let candidate = output_candidate(stem, ext, dir, index);
         match std::fs::hard_link(tmp, &candidate) {
             Ok(()) => {
                 std::fs::remove_file(tmp).map_err(Error::Io)?;
                 return Ok(candidate);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return reserve_and_rename(tmp, &stem, ext, dir, index),
+            Err(_) => return reserve_and_rename(tmp, stem, ext, dir, index),
         }
     }
     unreachable!()
@@ -355,13 +402,10 @@ fn reserve_and_rename(
             Ok(_) => {
                 if let Err(err) = std::fs::rename(tmp, &candidate) {
                     if let Err(error) = std::fs::remove_file(&candidate) {
-                        log::warn!(
-                            "could not remove placeholder {}: {error}",
-                            candidate.display()
-                        );
+                        log::warn!("could not remove placeholder: {error}");
                     }
                     if let Err(error) = std::fs::remove_file(tmp) {
-                        log::warn!("could not remove temp file {}: {error}", tmp.display());
+                        log::warn!("could not remove temp file: {error}");
                     }
                     return Err(Error::Io(err));
                 }
@@ -370,7 +414,7 @@ fn reserve_and_rename(
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 if let Err(error) = std::fs::remove_file(tmp) {
-                    log::warn!("could not remove temp file {}: {error}", tmp.display());
+                    log::warn!("could not remove temp file: {error}");
                 }
                 return Err(Error::Io(err));
             }
@@ -409,7 +453,7 @@ mod tests {
     #[test]
     fn outputs_never_include_the_input_format() {
         let engine = Engine::new();
-        for format in Format::ALL {
+        for &format in Format::ALL {
             assert!(
                 !engine.outputs_for(format).contains(&format),
                 "{format:?} offers itself"

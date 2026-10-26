@@ -91,11 +91,19 @@ fn main() {
             });
             snapshot::run(&dir);
         }
-        Some("--debug-resident-show") => app::debug_resident_show(),
+        Some("--debug-resident-show") => {
+            app::debug_resident_show(if args.iter().any(|a| a == "--actions") {
+                WheelKind::Actions
+            } else if args.iter().any(|a| a == "--tools") {
+                WheelKind::Tools
+            } else {
+                WheelKind::Convert
+            })
+        }
         Some("--debug-resident-drop") => {
-            let file = args
-                .get(1)
-                .expect("usage: --debug-resident-drop <file> [--slice N] [--kind convert|actions]");
+            let file = args.get(1).expect(
+                "usage: --debug-resident-drop <file> [--slice N] [--kind convert|tools|actions]",
+            );
             let slice = args
                 .iter()
                 .position(|a| a == "--slice")
@@ -109,6 +117,7 @@ fn main() {
                 .map(String::as_str)
             {
                 Some("actions") => crate::controller::WheelKind::Actions,
+                Some("tools") => crate::controller::WheelKind::Tools,
                 _ => crate::controller::WheelKind::Convert,
             };
             app::debug_resident_drop(std::path::PathBuf::from(file), kind, slice);

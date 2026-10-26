@@ -7,9 +7,14 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGContext, CGImage, CGImageAlphaInfo,
-    CGPDFBox, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreateWithURL,
-    CGPDFContextEndPage, CGPDFDocument, CGPDFPage,
+    CGPDFBox, CGPDFContextClose, CGPDFContextCreateWithURL, CGPDFDocument, CGPDFPage,
 };
+
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_pdf_kit::{PDFDocument, PDFPage};
 
 use crate::backend::{Backend, Control, Error};
 use crate::format::Format;
@@ -35,7 +40,11 @@ impl Backend for PdfBackend {
             | Format::Bmp
             | Format::Webp
             | Format::Avif
-            | Format::Gif => to == Format::Pdf,
+            | Format::Gif
+            | Format::Ico
+            | Format::Raw
+            | Format::Psd
+            | Format::Jxl => to == Format::Pdf,
             _ => false,
         }
     }
@@ -74,9 +83,21 @@ fn open_document(input: &Path) -> Result<CFRetained<CGPDFDocument>, Error> {
     Ok(document)
 }
 
-fn render_page(page: &CGPDFPage, crop: &CGRect, scale: f64) -> Result<CFRetained<CGImage>, Error> {
-    let width = (crop.size.width * scale).ceil() as usize;
-    let height = (crop.size.height * scale).ceil() as usize;
+/// Page size in points as displayed: the crop box, swapped for 90°/270°
+/// rotated pages.
+fn displayed_size(page: &CGPDFPage) -> CGSize {
+    let crop = CGPDFPage::box_rect(Some(page), CGPDFBox::CropBox);
+    if CGPDFPage::rotation_angle(Some(page)).rem_euclid(180) == 90 {
+        CGSize::new(crop.size.height, crop.size.width)
+    } else {
+        crop.size
+    }
+}
+
+fn render_page(page: &CGPDFPage, scale: f64) -> Result<CFRetained<CGImage>, Error> {
+    let size = displayed_size(page);
+    let width = (size.width * scale).ceil() as usize;
+    let height = (size.height * scale).ceil() as usize;
     let space = srgb().ok_or_else(|| Error::Backend("no sRGB colorspace".into()))?;
     let context = unsafe {
         CGBitmapContextCreate(
@@ -90,27 +111,24 @@ fn render_page(page: &CGPDFPage, crop: &CGRect, scale: f64) -> Result<CFRetained
         )
     }
     .ok_or_else(|| Error::Backend("CGBitmapContextCreate failed".into()))?;
-    let full = CGRect::new(
-        CGPoint::new(0.0, 0.0),
-        CGSize::new(width as f64, height as f64),
-    );
-    {
-        // opaque white background (PDFs have no alpha)
-        CGContext::set_gray_fill_color(Some(&context), 1.0, 1.0);
-        CGContext::fill_rect(Some(&context), full);
-        let target = CGRect::new(
+    // opaque white background (PDFs have no alpha)
+    CGContext::set_gray_fill_color(Some(&context), 1.0, 1.0);
+    CGContext::fill_rect(
+        Some(&context),
+        CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(crop.size.width * scale, crop.size.height * scale),
-        );
-        let transform =
-            CGPDFPage::drawing_transform(Some(page), CGPDFBox::CropBox, target, 0, true);
-        CGContext::concat_ctm(Some(&context), transform);
-        CGContext::draw_pdf_page(Some(&context), Some(page));
-    }
-    {
-        CGBitmapContextCreateImage(Some(&context))
-            .ok_or_else(|| Error::Encode("CGBitmapContextCreateImage failed".into()))
-    }
+            CGSize::new(width as f64, height as f64),
+        ),
+    );
+    // the drawing transform only ever scales down, so map the page at 1x
+    // (it handles crop origin and rotation) and scale the CTM ourselves
+    CGContext::scale_ctm(Some(&context), scale, scale);
+    let target = CGRect::new(CGPoint::new(0.0, 0.0), size);
+    let transform = CGPDFPage::drawing_transform(Some(page), CGPDFBox::CropBox, target, 0, true);
+    CGContext::concat_ctm(Some(&context), transform);
+    CGContext::draw_pdf_page(Some(&context), Some(page));
+    CGBitmapContextCreateImage(Some(&context))
+        .ok_or_else(|| Error::Encode("CGBitmapContextCreateImage failed".into()))
 }
 
 fn pdf_to_images(input: &Path, to: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
@@ -137,14 +155,11 @@ fn pdf_to_images(input: &Path, to: Format, output: &Path, ctl: &Control) -> Resu
             CGPDFDocument::page(Some(&document), number)
                 .ok_or_else(|| Error::Decode(format!("could not read page {number}")))?
         };
-        let crop = CGPDFPage::box_rect(Some(&page), CGPDFBox::CropBox);
         // 300 dpi, capped at MAX_SIDE per dimension
-        let mut scale = 300.0 / 72.0;
-        let longest = crop.size.width.max(crop.size.height);
-        if longest * scale > MAX_SIDE {
-            scale = MAX_SIDE / longest;
-        }
-        let image = render_page(&page, &crop, scale)?;
+        let size = displayed_size(&page);
+        let longest = size.width.max(size.height).max(1.0);
+        let scale = (300.0 / 72.0f64).min(MAX_SIDE / longest);
+        let image = render_page(&page, scale)?;
         let page_output = if single {
             output.to_path_buf()
         } else {
@@ -177,31 +192,170 @@ fn pdf_to_text(input: &Path, output: &Path) -> Result<(), Error> {
 }
 
 fn image_to_pdf(input: &Path, _from: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
-    if ctl.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let (source, image) = validated_source(input)?;
-    let image = oriented_image(&source, &image)?;
-    ctl.report(0.3);
-    let pixel_w = CGImage::width(Some(&image)) as f64;
-    let pixel_h = CGImage::height(Some(&image)) as f64;
-    let dpi = image_dpi(&source).unwrap_or(72.0).max(1.0);
-    let point_w = pixel_w * 72.0 / dpi;
-    let point_h = pixel_h * 72.0 / dpi;
-    let media_box = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(point_w, point_h));
+    images_to_pdf(&[input.to_path_buf()], output, ctl)
+}
+
+/// One page per image, each sized to its image at the image's DPI.
+pub(crate) fn images_to_pdf(
+    inputs: &[std::path::PathBuf],
+    output: &Path,
+    ctl: &Control,
+) -> Result<(), Error> {
     let url = cf_url(output)?;
     let context = unsafe {
-        CGPDFContextCreateWithURL(Some(&url), &media_box, None)
+        CGPDFContextCreateWithURL(Some(&url), std::ptr::null(), None)
             .ok_or_else(|| Error::Encode("CGPDFContextCreate failed".into()))?
     };
-    unsafe {
-        CGPDFContextBeginPage(Some(&context), None);
+    for (index, input) in inputs.iter().enumerate() {
+        if ctl.is_cancelled() {
+            CGPDFContextClose(Some(&context));
+            return Err(Error::Cancelled);
+        }
+        let page = validated_source(input).and_then(|(source, image)| {
+            let image = oriented_image(&source, &image)?;
+            Ok((image_dpi(&source), image))
+        });
+        let (dpi, image) = match page {
+            Ok(page) => page,
+            Err(error) => {
+                CGPDFContextClose(Some(&context));
+                return Err(error);
+            }
+        };
+        let dpi = dpi.unwrap_or(72.0).max(1.0);
+        let point_w = CGImage::width(Some(&image)) as f64 * 72.0 / dpi;
+        let point_h = CGImage::height(Some(&image)) as f64 * 72.0 / dpi;
+        let media_box = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(point_w, point_h));
+        unsafe { CGContext::begin_page(Some(&context), &media_box) };
         CGContext::draw_image(Some(&context), media_box, Some(&image));
-        CGPDFContextEndPage(Some(&context));
-        CGPDFContextClose(Some(&context));
+        CGContext::end_page(Some(&context));
+        ctl.report((index + 1) as f32 / inputs.len() as f32);
     }
-    ctl.report(1.0);
+    CGPDFContextClose(Some(&context));
     Ok(())
+}
+
+/// Open with PDFKit (page edits and rewriting); rejects locked documents.
+fn open_pdfkit(input: &Path) -> Result<Retained<PDFDocument>, Error> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&input.to_string_lossy()));
+    let document = unsafe { PDFDocument::initWithURL(PDFDocument::alloc(), &url) }
+        .ok_or_else(|| Error::Decode("not a readable PDF".into()))?;
+    if unsafe { document.isLocked() } {
+        return Err(Error::Decode("PDF is password protected".into()));
+    }
+    if unsafe { document.pageCount() } == 0 {
+        return Err(Error::Decode("PDF has no pages".into()));
+    }
+    Ok(document)
+}
+
+fn write_pdfkit(
+    document: &PDFDocument,
+    output: &Path,
+    options: Option<&NSDictionary<NSString, AnyObject>>,
+) -> Result<(), Error> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&output.to_string_lossy()));
+    let written = unsafe {
+        match options {
+            Some(options) => document.writeToURL_withOptions(&url, Some(options)),
+            None => document.writeToURL(&url),
+        }
+    };
+    if written {
+        Ok(())
+    } else {
+        Err(Error::Encode("could not write the PDF".into()))
+    }
+}
+
+/// A standalone copy of a page, so inserting it elsewhere never moves it
+/// out of its own document.
+fn page_copy(page: &PDFPage) -> Retained<PDFPage> {
+    unsafe { objc2::msg_send![page, copy] }
+}
+
+/// Re-save with images downsampled and recompressed as JPEG.
+pub(crate) fn compress_pdf(input: &Path, output: &Path, ctl: &Control) -> Result<(), Error> {
+    use objc2_pdf_kit::{
+        PDFDocumentOptimizeImagesForScreenOption, PDFDocumentSaveImagesAsJPEGOption,
+    };
+    let document = open_pdfkit(input)?;
+    ctl.report(0.2);
+    let yes = NSNumber::new_bool(true);
+    let options = unsafe {
+        NSDictionary::from_slices(
+            &[
+                PDFDocumentSaveImagesAsJPEGOption,
+                PDFDocumentOptimizeImagesForScreenOption,
+            ],
+            &[yes.as_ref() as &AnyObject, yes.as_ref() as &AnyObject],
+        )
+    };
+    write_pdfkit(&document, output, Some(&options))?;
+    crate::edit::ensure_smaller(input, output)
+}
+
+/// Turn every page a quarter clockwise.
+pub(crate) fn rotate_pdf(input: &Path, output: &Path, ctl: &Control) -> Result<(), Error> {
+    let document = open_pdfkit(input)?;
+    let count = unsafe { document.pageCount() };
+    for index in 0..count {
+        if let Some(page) = unsafe { document.pageAtIndex(index) } {
+            unsafe { page.setRotation((page.rotation() + 90).rem_euclid(360)) };
+        }
+    }
+    ctl.report(0.5);
+    write_pdfkit(&document, output, None)
+}
+
+/// One PDF per page in the directory `output`.
+pub(crate) fn split_pdf(input: &Path, output: &Path, ctl: &Control) -> Result<(), Error> {
+    let document = open_pdfkit(input)?;
+    let count = unsafe { document.pageCount() };
+    if count < 2 {
+        return Err(Error::Backend("this PDF has only one page".into()));
+    }
+    std::fs::create_dir_all(output).map_err(Error::Io)?;
+    let stem = crate::engine::output_stem(input);
+    let digits = count.to_string().len();
+    for index in 0..count {
+        if ctl.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let page = unsafe { document.pageAtIndex(index) }
+            .ok_or_else(|| Error::Decode(format!("could not read page {}", index + 1)))?;
+        let single = unsafe { PDFDocument::init(PDFDocument::alloc()) };
+        unsafe { single.insertPage_atIndex(&page_copy(&page), 0) };
+        let name = format!("{stem} {:0>digits$}.pdf", index + 1);
+        write_pdfkit(&single, &output.join(name), None)?;
+        ctl.report((index + 1) as f32 / count as f32);
+    }
+    Ok(())
+}
+
+/// Append every page of `inputs[1..]` to `inputs[0]`, in order.
+pub(crate) fn merge_pdfs(
+    inputs: &[std::path::PathBuf],
+    output: &Path,
+    ctl: &Control,
+) -> Result<(), Error> {
+    let (first, rest) = inputs
+        .split_first()
+        .ok_or_else(|| Error::Backend("nothing to merge".into()))?;
+    let merged = open_pdfkit(first)?;
+    for (done, input) in rest.iter().enumerate() {
+        if ctl.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let document = open_pdfkit(input)?;
+        for index in 0..unsafe { document.pageCount() } {
+            if let Some(page) = unsafe { document.pageAtIndex(index) } {
+                unsafe { merged.insertPage_atIndex(&page_copy(&page), merged.pageCount()) };
+            }
+        }
+        ctl.report((done + 1) as f32 / inputs.len() as f32);
+    }
+    write_pdfkit(&merged, output, None)
 }
 
 /// DPI from the source's top-level properties, falling back to 72.
@@ -223,6 +377,7 @@ fn image_dpi(source: &objc2_image_io::CGImageSource) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_core_graphics::{CGPDFContextBeginPage, CGPDFContextEndPage};
     use tempfile::TempDir;
 
     fn ctl() -> Control {
@@ -267,22 +422,39 @@ mod tests {
     }
 
     fn tiny_png(path: &Path) {
-        let mut file = std::fs::File::create(path).unwrap();
-        let encoder = png_encoder();
-        encoder(&mut file);
+        crate::image::tests::write_image(path.to_path_buf(), (4, 2), Format::Png, |_, _| {
+            [200, 30, 30, 255]
+        });
     }
 
-    fn png_encoder() -> impl Fn(&mut dyn std::io::Write) {
-        |file: &mut dyn std::io::Write| {
-            // 4x2 PNG via the image crate
-            let mut image = image::RgbImage::new(4, 2);
-            for pixel in image.pixels_mut() {
-                *pixel = image::Rgb([200, 30, 30]);
-            }
-            use image::ImageEncoder;
-            image::codecs::png::PngEncoder::new(&mut *file)
-                .write_image(image.as_raw(), 4, 2, image::ExtendedColorType::Rgb8)
+    #[test]
+    fn page_render_fills_the_canvas() {
+        let dir = TempDir::new().unwrap();
+        let pdf = dir.path().join("red.pdf");
+        let media_box = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(144.0, 72.0));
+        let context =
+            unsafe { CGPDFContextCreateWithURL(Some(&cf_url(&pdf).unwrap()), &media_box, None) }
                 .unwrap();
+        unsafe { CGPDFContextBeginPage(Some(&context), None) };
+        CGContext::set_rgb_fill_color(Some(&context), 1.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(Some(&context), media_box);
+        CGPDFContextEndPage(Some(&context));
+        CGPDFContextClose(Some(&context));
+        drop(context);
+        let png = dir.path().join("red.png");
+        PdfBackend
+            .convert(&pdf, Format::Pdf, Format::Png, &png, &ctl())
+            .unwrap();
+        let (rgba, w, h) = crate::image::tests::decode(&png);
+        assert_eq!((w, h), (600, 300));
+        // corners too: the old renderer centred the page at 1x
+        for (x, y) in [(2, 2), (w - 3, h - 3), (w / 2, h / 2)] {
+            let at = ((y * w + x) * 4) as usize;
+            assert!(
+                rgba[at] > 240 && rgba[at + 1] < 20,
+                "pixel ({x},{y}) {:?}",
+                &rgba[at..at + 4]
+            );
         }
     }
 

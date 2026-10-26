@@ -122,6 +122,11 @@ fn capture(
     image
 }
 
+/// (name, files, wheel kind, hover offset)
+type WheelCase = (&'static str, Vec<PathBuf>, WheelKind, Option<(f32, f32)>);
+/// (name, controller setup)
+type HudCase = (&'static str, Box<dyn Fn(&Rc<RefCell<Controller>>)>);
+
 pub fn run(out_dir: &Path) {
     std::fs::create_dir_all(out_dir).expect("mkdir");
     let platform = gpui_platform::current_platform(false);
@@ -155,7 +160,7 @@ pub fn run(out_dir: &Path) {
     let synthetic_outputs: Arc<dyn Fn(Format) -> Vec<Format> + Send + Sync> = Arc::new(outputs);
     let synthetic_cases = ["convert-1slice", "convert-8slices-hover0"];
 
-    let cases: Vec<(&str, Vec<PathBuf>, WheelKind, Option<(f32, f32)>)> = vec![
+    let cases: Vec<WheelCase> = vec![
         (
             "convert-heic-hover2",
             vec![heic],
@@ -168,8 +173,24 @@ pub fn run(out_dir: &Path) {
             WheelKind::Convert,
             None,
         ),
-        ("convert-empty", vec![empty_dir], WheelKind::Convert, None),
-        ("tools-empty", vec![jpg.clone()], WheelKind::Tools, None),
+        (
+            "convert-empty",
+            vec![empty_dir.clone()],
+            WheelKind::Convert,
+            None,
+        ),
+        (
+            "tools-image-hover3",
+            vec![jpg.clone()],
+            WheelKind::Tools,
+            Some(center_offset(3.0, 7.0)),
+        ),
+        (
+            "tools-folder",
+            vec![empty_dir.clone()],
+            WheelKind::Tools,
+            None,
+        ),
         ("actions-idle", vec![jpg.clone()], WheelKind::Actions, None),
         (
             "actions-hover-airdrop",
@@ -204,10 +225,11 @@ pub fn run(out_dir: &Path) {
         } else {
             Arc::clone(&real_outputs)
         };
-        let controller = Rc::new(RefCell::new(Controller::new(outputs_fn)));
-        controller
-            .borrow_mut()
-            .update(Input::DragStarted { files, cursor });
+        let tools_engine = Arc::clone(&engine);
+        let controller = Rc::new(RefCell::new(Controller::new(outputs_fn).with_tools(
+            Arc::new(move |files: &[std::path::PathBuf]| tools_engine.tools_for(files)),
+        )));
+        controller.borrow_mut().update(Input::DragStarted { files });
         controller.borrow_mut().update(Input::ModifierPressed {
             modifier: modifier(&kind),
             cursor,
@@ -234,13 +256,12 @@ pub fn run(out_dir: &Path) {
     // ---- HUD states ----
     let jpg_drop = vec![fixtures.join("a.jpg")];
     let heic_for_hud = fixtures.join("shot.heic");
-    let hud_cases: Vec<(&str, Box<dyn Fn(&Rc<RefCell<Controller>>)>)> = vec![
+    let hud_cases: Vec<HudCase> = vec![
         (
             "hud-progress",
             Box::new(move |controller: &Rc<RefCell<Controller>>| {
                 controller.borrow_mut().update(Input::DragStarted {
                     files: jpg_drop.clone(),
-                    cursor,
                 });
                 controller.borrow_mut().update(Input::ModifierPressed {
                     modifier: Modifier::Shift,
@@ -261,7 +282,6 @@ pub fn run(out_dir: &Path) {
             Box::new(move |controller: &Rc<RefCell<Controller>>| {
                 controller.borrow_mut().update(Input::DragStarted {
                     files: vec![heic_for_hud.clone()],
-                    cursor,
                 });
                 controller.borrow_mut().update(Input::ModifierPressed {
                     modifier: Modifier::Shift,

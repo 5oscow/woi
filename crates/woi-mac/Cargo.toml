@@ -13,13 +13,16 @@ block2 = "0.6.2"
 log = "0.4.29"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "block2", "NSEvent", "objc2-core-foundation", "NSApplication", "NSOpenPanel", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage", "NSButton", "NSControl", "NSSavePanel", "NSPanel", "NSSharingService", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSScreen", "NSResponder", "NSView", "NSWindow", "NSVisualEffectView", "NSBezierPath", "NSGraphics", "NSColor",
+    "block2", "NSEvent", "objc2-core-foundation", "NSApplication", "NSOpenPanel", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage", "NSButton", "NSControl", "NSSavePanel", "NSPanel", "NSSharingService", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSScreen", "NSResponder", "NSView", "NSWindow", "NSVisualEffectView", "NSBezierPath", "NSGraphics", "NSColor", "NSAccessibility", "objc2-quartz-core",
 ] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
     "CGEvent", "CGEventSource", "CGEventTypes",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "NSArray", "NSEnumerator", "NSString", "NSURL",
+    "NSArray", "NSEnumerator", "NSString", "NSURL", "NSValue",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
+    "std", "objc2-core-foundation", "CALayer", "CAAnimation", "CAMediaTiming", "CAMediaTimingFunction", "CATransform3D",
 ] }
 thiserror = "2.0.21"
 

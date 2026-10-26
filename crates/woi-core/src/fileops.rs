@@ -30,10 +30,7 @@ pub fn copy_into(source: &Path, dest_dir: &Path) -> Result<PathBuf, Error> {
         Ok(()) => Ok(destination),
         Err(error) => {
             if let Err(cleanup) = remove_tree(&destination) {
-                log::warn!(
-                    "failed to remove partial copy {}: {cleanup}",
-                    destination.display()
-                );
+                log::warn!("failed to remove partial copy: {cleanup}");
             }
             Err(error)
         }
@@ -55,7 +52,7 @@ pub fn move_into(source: &Path, dest_dir: &Path) -> Result<PathBuf, Error> {
             match outcome {
                 Ok(copied) => {
                     if let Err(error) = remove_tree(source) {
-                        log::warn!("move cleanup failed for {}: {error}", source.display());
+                        log::warn!("move cleanup failed: {error}");
                     }
                     Ok(copied)
                 }

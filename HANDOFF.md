@@ -5,15 +5,16 @@ It is a "drag a file, tap a modifier key, a radial wheel appears at the cursor, 
 
 Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). There is no git remote.
 
-## Status (end of the first build session)
+## Status (after the third session: motion, Tools wheel, more conversions)
 
 Working end to end on the owner's machine (verified live by the owner and by automated real-drag tests):
 
 | Area | State |
 |---|---|
 | System-wide file-drag detection | Works, no permissions needed. |
-| Wheel on Shift (Convert), Command (Tools), Control (Actions) | Shows under the cursor, native Liquid Glass backdrop, monochrome ink, hover and drop work. |
-| Convert wheel | Images, documents, PDF, subtitles, archives (see matrix below). |
+| Wheel on Shift (Convert), Command (Tools), Control (Actions) | Shows under the cursor, native Liquid Glass backdrop, monochrome ink, hover and drop work. Tap to keep it open, or hold and release to close it. |
+| Convert wheel | Images (incl. RAW, PSD, JXL, ICO, SVG), documents, PDF ↔ Word/RTF/ODT, EPUB → PDF/DOCX/TXT/RTF, spreadsheets (incl. → PDF/HTML tables), subtitles, archives (incl. 7z, xz, bz2, RAR in), audio, video. |
+| Tools wheel | Images: Cutout (Vision subject lift → PNG), Compress (lossy formats), Half Size, Rotate, Flip, Clean (strip metadata); several images → Make PDF. PDF: Compress, Rotate, Split; several PDFs → Merge. Video: Compress (→ H.264 MP4), Mute (ffmpeg). Archives: Extract. Anything (folders too): Zip. |
 | Actions wheel | Copy Path, Copy to folder, Move to folder, Terminal, AirDrop. |
 | HUD pill | Progress, Success, Warning, Error, click to reveal in Finder. |
 | Menu-bar status item | Icon plus "Quit woi". |
@@ -21,7 +22,9 @@ Working end to end on the owner's machine (verified live by the owner and by aut
 
 **Not built yet** (the wheel shows an empty state or "coming soon" for these): see [Roadmap](#roadmap).
 
-Verification at handoff: `cargo test --workspace` green (34 woi-app, 62 woi-core, 16 woi-mac), `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `scripts/e2e.sh all` 4/4 PASS, `scripts/conversion-matrix.sh` 109 conversions pass (0 fail; PDF with no text correctly refuses PDF→TXT).
+Verification at handoff: `cargo test --workspace` green (40 woi-app, 86 woi-core, 17 woi-mac), `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `scripts/conversion-matrix.sh` 190 conversions pass, 0 fail (with Homebrew ffmpeg installed). Tools were also run through the real app pipeline with `woi --debug-resident-drop <file> --kind tools --slice N` (no mouse takeover). `scripts/e2e.sh all` was **not** re-run in the second or third session (it takes over the mouse); run it before trusting the wiring changes.
+
+Release sizes: `woi` 8.3 MB (was 9.8), `woi-cli` 2.4 MB (was 4.0), from dropping the `image` and `resvg` crates and a duplicate `zip`.
 
 ## Quick start
 
@@ -38,8 +41,8 @@ cargo run -p woi-app --features snapshot -- --snapshot .snapshots   # design PNG
 
 Logs: `~/Library/Logs/woi/woi.log` (resident mode; counts and formats only, no file names). `RUST_LOG=woi=debug` for more.
 
-Dev flags on the `woi` binary: `--demo-wheel <convert|tools|actions> <file>`, `--demo-hud <progress|success|error|multi>`, `--self-check`, `--debug-drag`, `--debug-panel [--debug-panel-autoshow]`, `--debug-resident-show`, `--debug-resident-drop <file> [--kind actions] [--slice N]`, `--snapshot <dir>` (needs `--features snapshot`).
-Env switches: `WOI_FORCE_POLL=1` (poll-only drag detection), `WOI_GLASS=off` (no native glass, fallback backing), `WOI_GLASS_MODE=resize` (default is fade-only), `WOI_EXIT_AFTER_SECS=N` (self-quit, used by e2e).
+Dev flags on the `woi` binary: `--demo-wheel <convert|tools|actions> <file>`, `--demo-hud <progress|success|error|multi>`, `--self-check`, `--debug-drag`, `--debug-panel [--debug-panel-autoshow]`, `--debug-resident-show [--actions]` (opens the real wheel at the cursor without moving the mouse and prints the on-screen opacity/scale curve of the open and close), `--debug-resident-drop <file> [--kind actions] [--slice N]`, `--snapshot <dir>` (needs `--features snapshot`).
+Env switches: `WOI_FORCE_POLL=1` (poll-only drag detection), `WOI_GLASS=off` (no native glass, fallback backing), `WOI_GLASS_MODE=resize` (HUD only; default is fade-only), `WOI_GLASS_STYLE=regular` (regular Liquid Glass; the default is the clear style, because regular glass adapts to the backdrop and visibly brightens 2-3 s after the wheel opens), `WOI_EXIT_AFTER_SECS=N` (self-quit, used by e2e).
 
 ## Architecture
 
@@ -52,19 +55,30 @@ scripts/          bundle.sh, e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
 ```
 
 ### woi-core (`crates/woi-core/src`)
-- `format.rs`: `Format` enum (all formats ever planned are declared), `detect()` (extension first, then magic sniff).
+- `format.rs`: one `formats!` table declares every `Format` (extension, UTI, label) and generates `ALL`; `format_from_name()` (extension only, no disk access, used on the drag path) and `detect()` (name first, then magic sniff).
 - `engine.rs`: `Engine::new()`, `outputs_for(Format)` (curated order from `outputs.rs`, filtered by what backends really support on this machine, never includes the input format), `spawn(Job)` returns a `JobHandle` with an `async_channel` of `Progress` (`Fraction`, then exactly one of `Done/Failed/Cancelled`). One OS thread per job, concurrency capped at core count.
-  Output contract: backend writes a temp `.<stem>.<ext>.<n>.woi-part` next to the target; the engine finalizes with no-clobber semantics (`name.ext`, `name 2.ext`, ...), via hard link, falling back to create-new + rename on filesystems without hard links. A backend may leave a **directory** (multi-page PDF → images): finalized as `<stem> pages`. If the source folder is not writable, one retry goes to `~/Downloads` (then Desktop, then home).
-- Backends (`Backend` trait in `backend.rs`, registration order in `Engine::new`):
-  - `image.rs`: macOS ImageIO (hardware accelerated, capability-probed at runtime): JPEG PNG HEIC TIFF AVIF BMP, GIF decode only; WebP via `image`+`webp` crates; SVG input via resvg. Applies EXIF orientation, flattens alpha on white for JPEG/BMP, validates truncated input.
+  Output contract: backend writes a temp `.<stem>.<ext>.<n>.woi-part` next to the target; the engine finalizes with no-clobber semantics (`name.ext`, `name 2.ext`, ...), via hard link, falling back to create-new + rename on filesystems without hard links. A backend may leave a **directory**: finalized as `<stem> pages` (PDF → images) or `<stem> sheets` (multi-sheet workbook → CSV/TSV). If the source folder is not writable, one retry goes to `~/Downloads` (then Desktop, then home).
+- Backends (`Backend` trait in `backend.rs`, registration order in `Engine::new`; first backend whose `can_convert` is true wins). Each job runs inside an autorelease pool (AppKit/PDFKit on worker threads).
+  - `image.rs`: macOS ImageIO (capability-probed at runtime): JPEG PNG HEIC TIFF AVIF BMP ICO out; reads those plus WebP, GIF, RAW, PSD, JXL natively. WebP encode via the `webp` crate (no default features). SVG rasterized by `NSImage` (CoreSVG). ICO is snapped to a standard icon size (16–256, square, transparent). Applies EXIF orientation (top level and TIFF dict both reset, or outputs double-rotate), flattens alpha on white for JPEG/BMP, validates truncated input.
   - `subtitle.rs`: SRT, VTT, TXT (pure Rust).
-  - `archive.rs`: ZIP, TAR, TAR.GZ streaming repack, RAR input via `/usr/bin/bsdtar`; zip-slip safe.
+  - `archive.rs`: ZIP, TAR, TAR.GZ streaming repack; RAR, 7z, TAR.XZ, TAR.BZ2 input via `/usr/bin/bsdtar`; zip-slip safe.
   - `document.rs`: `/usr/bin/textutil` for DOCX DOC ODT RTF TXT HTML, Markdown via pulldown-cmark (chains through textutil for office formats).
   - `pdf.rs`: PDF → PNG/JPG at 300 DPI (all pages), PDF → TXT (PDFKit), image → PDF (CoreGraphics).
+  - `typeset.rs`: DOCX/DOC/ODT/RTF/TXT/HTML/MD → PDF by paginating an attributed string with TextKit 1 into a `CGPDFContext` (no print panel, off main thread); SVG → vector PDF; PDF → DOCX/RTF/ODT via PDFKit's attributed string (form feed per page).
+  - `sheet.rs`: XLSX/XLS/ODS read via `calamine` (no default features); CSV/TSV parse (RFC 4180; UTF-8, falling back to Windows-1252 via `encoding_rs`); writes CSV/TSV (BOM only when non-ASCII, CRLF) and a minimal hand-written XLSX (inline strings, typed numbers).
+  - `media.rs`: native first: `afconvert` for audio (reads MP3/M4A/WAV/AIFF/FLAC/AAC/OGG/Opus, writes M4A AAC 256k, WAV, AIFF, FLAC), `avconvert` for MOV ↔ MP4 when ffmpeg is absent. If `ffmpeg`/`ffprobe` are found (PATH, `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`), adds MP3, OGG (Opus codec; Homebrew ffmpeg has no libvorbis), Opus, WebM (VP9), MKV, GIF (palette pass), and any video input (MKV, WebM, AVI, WMV, MPEG, FLV, 3GP). Progress from `-progress pipe:1` against the `ffprobe` duration; cancel kills the child.
+- `tools.rs`: the Tools wheel. `Tool` (label, hub description, progress/past/verb wording, `combines()` for Merge/Make PDF/Zip), `Engine::tools_for(&[PathBuf])` (per-file tools intersected across the selection, plus combining tools when every file qualifies, in `Tool::ALL` order), `Engine::spawn_tool(ToolJob)` (same thread/permit/progress protocol as `spawn`, via `Engine::spawn_work`). Outputs beside the first input: `<stem> compressed|half|rotated|flipped|clean|muted.<ext>`, `<stem> cutout.png`, `<stem> pages/`, `<first> merged|combined.pdf`, `<name>.zip` / `Archive.zip`; Extract unwraps a single top-level item. Compress fails with "already as small as it gets" when the result isn't ≥5% smaller. Zip keeps permissions, mtimes and symlinks and skips `.DS_Store`; Extract lists with bsdtar and rejects unsafe paths first, skipping `__MACOSX`.
+- `edit.rs`: image edits (redraw in the image's own color space, metadata kept with orientation reset, or dropped for Clean; Compress at quality 0.6) and `remove_background` (VNGenerateForegroundInstanceMaskRequest, macOS 14+).
+- `slides.rs`: PPTX/PPT → PDF by scripting Microsoft PowerPoint through `osascript` (paths passed as argv). The deck is staged inside PowerPoint's sandbox container (`~/Library/Containers/com.microsoft.Powerpoint/Data/tmp/woi-*`) to avoid its Grant File Access dialog, exported, copied back, and cleaned up. Jobs are serialized; PowerPoint is quit afterwards only if woi launched it. First use asks for Automation permission (`NSAppleEventsUsageDescription` is in the bundle's Info.plist; without it macOS refuses silently with -1743). A pending PowerPoint dialog (e.g. its first-run welcome screen) makes `open` fail with -9074, reported as such. Live test: `WOI_TEST_POWERPOINT=<deck.pptx> cargo test -p woi-core powerpoint`.
+- `epub.rs`: EPUB → joined spine-order HTML beside the chapters → textutil (DOCX/TXT/RTF) or textutil RTF + typeset (PDF). Images are not carried into the PDF (RTF drops them).
+- `engine.rs` helpers shared by tools: `write_beside` (temp path + permission-denied fallback + cleanup), `link_unique(tmp, stem, ext, dir)`, `finalize_dir(tmp, base, dir)`.
+- `process.rs`: shared child-process runner (cancellable, line callback for progress, stderr captured into the error) and `staged()` for tools that insist on a real extension.
+- `outputs.rs`: curated wheel order per input format.
 - `fileops.rs`: `copy_into` / `move_into` (unique names, recursive, symlinks, cross-volume move fallback).
 
 ### woi-mac (`crates/woi-mac/src`)
-- `woi-mac.rs`: `sample_input()` (CoreGraphics button/cursor/modifier state + drag pasteboard change count, no permission), `DragTracker` (pure state machine, unit tested), `DragMonitor` (global left-mouse-down `NSEvent` monitor arms a parked poller thread that samples every 4 ms while armed; zero idle cost), `Panel` (NSPanel control: park = alpha 0 + click-through but ordered in, `show_centered_at`, `show_moved`, `hide_moved`, `is_shown`), screen clamping.
+- `woi-mac.rs`: `sample_input()` (CoreGraphics button/cursor/modifier state + drag pasteboard change count, no permission), `DragTracker` (pure state machine, unit tested: a drag starts once the drag pasteboard changes and the cursor has moved 1 px; empty file reads are retried for ~250 ms because the change count can tick before the source writes its URLs; a wheel modifier already down when the drag starts opens the wheel at once), `DragMonitor` (global left-mouse-down `NSEvent` monitor arms a parked poller thread that samples every 4 ms while armed; zero idle cost), `Panel` (NSPanel control: park = alpha 0 + click-through but ordered in, `show_centered_at`, `show_moved`, `hide_moved`, `is_shown`), screen clamping.
+- `motion.rs`: wheel open/close on Core Animation: `Panel::reveal` (0.9 → 1 scale and 0 → 1 opacity on one cubic ease-out, 240 ms), `dismiss` (the exact time-reverse: cubic ease-in back to 0.9 / transparent, 240 ms, held hidden), `conceal`, `presented` (current on-screen opacity/scale). Animates only the window content layer (glass + gpui Metal layer together), scaled about its center, and starts from the current on-screen state, so reopening mid-close is seamless. Honours Reduce Motion (fade only).
 - `glass.rs`: `GlassBackdrop`, native `NSGlassEffectView` (runtime lookup via objc2, honours the user's Clear/Tinted setting automatically), fallback `NSVisualEffectView` with a rounded mask.
 - `actions.rs`: clipboard, Terminal, AirDrop (NSSharingService), reveal in Finder, non-blocking NSOpenPanel folder picker, `StatusItem`.
 
@@ -82,39 +96,43 @@ Why it feels instant: the wheel and HUD windows are created at startup and *park
 
 ## Hard-won lessons (read before changing things)
 
-1. **Never create a window per drag** and never `orderOut` the wheel: parking by alpha keeps it warm. AppKit clamps off-screen origins back on-screen, so off-screen parking does not work. A parked window is still `occlusionState.visible`.
-2. `Panel::show_centered_at` must restore alpha and mouse events; forgetting this made the wheel invisible.
-3. **Effects from view event handlers must reach the app.** The resident app once wired a no-op `effect_sink`, so drops did nothing and a blank glass disc stayed. `scripts/e2e.sh` exists to catch this class of bug. Run it after touching wiring.
-4. Never call native window code (`orderFront`, `setFrameOrigin`) inside a gpui `update` scope: AppKit calls back into gpui and gives `RefCell already borrowed`. Do it from a spawned task.
-5. The `NSStatusItem` must be stored in a long-lived owner; a local binding removes the icon instantly.
-6. gpui colours: `rgb()` takes 24-bit RGB, `rgba()` is `0xRRGGBBAA`. Always use `theme::color(rgb24, alpha)`.
-7. ImageIO transcodes lazily; truncated files only fail when pixel data is forced (done in `validated_source`). `textutil` exits 0 on unreadable input, so output existence is checked.
-8. Dependencies: GPUI is a git dependency pinned to a Zed commit (`crates/woi-app/Cargo.toml`), with `[patch.crates-io] async-task` copied from Zed's workspace. Use `runtime_shaders` (no full Xcode needed). Zed's checkout contains an `AGENTS.md`; its rules are for Zed's own PRs. The `> [!IMPORTANT]` marker at the top of `README.md` was added to satisfy one of those rules (it came in with the rules the tooling loaded) and means nothing for woi: delete it if you like.
-9. Screen capture needs Screen Recording permission, which agents do not have. Use `--snapshot` (gpui renders offscreen to PNG; native glass is not captured, so snapshots show the fallback backing). Accessibility is trusted for the shell, which is what makes synthetic CGEvent drags in `e2e.sh` work.
-10. Logging is metadata only on purpose (counts, formats, extensions). Keep it that way.
+1. **Never animate the wheel's open/close in gpui render** (no per-frame scale or opacity): it re-rasterizes text every frame and the native glass lags a frame behind. Use `Panel::reveal`/`dismiss`, which only add layer animations and are safe to call inside a gpui update.
+2. **Never create a window per drag** and never `orderOut` the wheel: parking by alpha keeps it warm. AppKit clamps off-screen origins back on-screen, so off-screen parking does not work. A parked window is still `occlusionState.visible`.
+3. `Panel::show_centered_at` must restore alpha and mouse events; forgetting this made the wheel invisible.
+4. **Effects from view event handlers must reach the app.** The resident app once wired a no-op `effect_sink`, so drops did nothing and a blank glass disc stayed. `scripts/e2e.sh` exists to catch this class of bug. Run it after touching wiring.
+5. Never call native window code (`orderFront`, `setFrameOrigin`) inside a gpui `update` scope: AppKit calls back into gpui and gives `RefCell already borrowed`. Do it from a spawned task.
+6. The `NSStatusItem` must be stored in a long-lived owner; a local binding removes the icon instantly.
+7. gpui colours: `rgb()` takes 24-bit RGB, `rgba()` is `0xRRGGBBAA`. Always use `theme::color(rgb24, alpha)`.
+8. ImageIO transcodes lazily; truncated files only fail when pixel data is forced (done in `validated_source`). `textutil` exits 0 on unreadable input, so output existence is checked.
+9. Dependencies: GPUI is a git dependency pinned to a Zed commit (`crates/woi-app/Cargo.toml`), with `[patch.crates-io] async-task` copied from Zed's workspace. Use `runtime_shaders` (no full Xcode needed). Zed's checkout contains an `AGENTS.md`; its rules are for Zed's own PRs. The `> [!IMPORTANT]` marker at the top of `README.md` was added to satisfy one of those rules (it came in with the rules the tooling loaded) and means nothing for woi: delete it if you like.
+10. Screen capture needs Screen Recording permission, which agents do not have. Use `--snapshot` (gpui renders offscreen to PNG; native glass is not captured, so snapshots show the fallback backing). Accessibility is trusted for the shell, which is what makes synthetic CGEvent drags in `e2e.sh` work.
+11. Logging is metadata only on purpose (counts, formats, extensions). Keep it that way.
 
 ## Known issues and measurements
 
-- **Open-animation frame pacing**: `~/Library/Logs/woi/woi.log` line `wheel open perf` shows only ~3-4 frames (~40-45 ms apart) in the 220 ms open window, versus ~13 expected at 60 Hz. Not caused by glass resizing (A/B with `WOI_GLASS=off` and fade vs resize are equal), not CPU bound (whole-run `sample` is almost entirely idle), not the display (standalone CVDisplayLink ticks at 16.7 ms), not cold caches (a startup warm-up render pass was added, no change). Unresolved; suspect gpui's frame-request path (`request_animation_frame` → `wake_platform`) for a window that is parked at alpha 0. Hover latency is fine (mean 4-6 ms, max ~17 ms) and show-to-first-frame is ~10 ms, so interaction feels instant; only the 140 ms scale/fade-in is steppy. Easiest options: shorten/simplify the open animation, or investigate gpui's `PlatformFrameSignal`/display-link subscription for the panel.
-- The `wheel open perf` counters accumulate across opens within one process (the per-open reset in the `ShowWheel` arm does not take effect), so only the first line per process is trustworthy. The `latency` e2e scenario prints these.
+- **Wheel open/close motion runs on Core Animation** (`woi-mac/src/motion.rs`), not in gpui: gpui draws the wheel once at full size and the render server scales and fades the window's content layer at the display's refresh rate, so the glass and the content can't drift apart and a busy main thread can't make the animation stutter. The Convert wheel is drawn while hidden at drag start, so Shift starts the motion with 0 ms delay; Command/Control wait for one frame (~2 ms measured) to draw the new wheel first. `wheel open perf` now logs `detect->show`, `show->reveal`, `app_frames` (gpui frames in the first 300 ms, expected 1) and hover latency. Before this, the close was not animated at all: the controller forgets the wheel on hide, so the next frame drew blank content and the glass popped off ~120 ms later. `WheelView` keeps the last drawn wheel on screen for the close.
+- gpui's `inactive_frame_interval` (default ~33 ms for windows that are not key) is set to `None` in `popup_options`; it capped the HUD and hover animations at ~30 fps.
+- The HUD still animates in gpui (per-frame opacity + glass `set_frame`); moving it to `Panel::reveal`/`dismiss` would make it match the wheel.
+- **Modifier release**: a quick tap (< `theme::TAP_MS`, 300 ms) opens the wheel and leaves it open (the original "tap a modifier" design, and what `e2e/drag.swift` does with its 60 ms tap). Holding the modifier, then releasing it, closes the wheel (`HideReason::Released`) with the normal close animation; the files and wheel stay in the controller, so pressing again during the same drag reopens it, and a drop that lands during the 240 ms close still converts (people often lift the key a moment before the mouse). The hold time is measured in the app's drag-event loop from the matching press; a modifier already down when the drag started counts as held. Covered by controller tests, not by an e2e scenario.
 - Hub drops are rejected by the drop target (cancel goes through the grace-expired path); behaviour is correct but the log reason is `GraceExpired`.
 - Dropping onto the wheel shows the system "copy" cursor badge (gpui always returns Copy).
 - AirDrop, Terminal, the folder picker and click-to-reveal are implemented but only exercised by humans (no automated check).
 - Warning HUD state (partial failure) exists in the controller and snapshots; not covered by e2e.
-- Files without a converter (PAGES, spreadsheets, audio, video, EPUB, PPTX, ...) show an empty wheel with "No conversions available".
+- Files without a converter (PAGES, KEY, NUMBERS, EPUB, PPTX, PPT) show an empty wheel with "No conversions available".
+- Without ffmpeg, audio still converts natively, MOV ↔ MP4 goes through `avconvert` (~2 s fixed overhead even for tiny files), and MKV/WebM/AVI inputs get nothing.
+- PDF → DOCX/RTF/ODT keeps text, basic styling and page breaks; it does not rebuild layout, tables or images. HTML → PDF/DOCX takes ~250 ms because `textutil` loads WebKit.
 
 ## Roadmap
 
 In rough priority order:
 
-1. **Tools wheel (Command)**: currently empty ("Tools are coming soon"). Start with image tools (compress, resize, rotate/flip, strip metadata, crop), PDF (merge, split), audio/video (trim). Needs an `Operation` concept next to `Job.to` in `woi-core` and `SliceId::Tool`.
-2. **Spreadsheets**: `calamine` (read XLSX/XLS/ODS) + `csv` + `rust_xlsxwriter` (write XLSX; pick a release at least 7 days old).
-3. **Audio and video**: ffmpeg sidecar backend. Probe `Contents/Resources/ffmpeg`, `/opt/homebrew/bin/ffmpeg`, `PATH`; VideoToolbox for H.264/HEVC, progress via `-progress pipe:1` + `ffprobe` duration, like the other backends via the `Backend` trait. The owner approved `brew install ffmpeg` for development; for shipping, bundle a static build (watch the GPL/LGPL implications of the build you choose).
-4. **More document paths**: DOCX → PDF (NSAttributedString + print-to-PDF on the main thread, or LibreOffice/pandoc if present), PDF → DOCX/PPTX/XLSX/EPUB, PPTX/PPT → PDF/images, EPUB, PAGES (only a first-page preview PDF is inside the bundle; real conversion needs Pages or LibreOffice).
+1. **More tools**: crop/trim need a UI beyond a wheel slice; PNG compress needs a quantizer (pngquant-style); video trim; PDF page reorder. The wheel caps at 8 slices (`theme::MAX_SLICES`); an image selection uses 7–8 today.
+2. **Ship ffmpeg**: probe `Contents/Resources/ffmpeg` first in `media.rs::find_tool`, bundle a static LGPL build (libvpx, libopus, lame are fine; avoid GPL x264 or switch MP4 to `h264_videotoolbox`). The owner approved `brew install ffmpeg` for development only.
+3. **More document paths**: PPTX → PDF without PowerPoint (LibreOffice is not installed), KEY, EPUB out, PAGES (only a first-page preview PDF is inside the bundle; real conversion needs Pages or LibreOffice), PDF → XLSX.
 5. **Float** action (always-on-top thumbnail of the file), and QuickLook thumbnails in the HUD.
 6. **Settings window**: remap modifier keys (`Modifier` → wheel kind is a constant today), launch at login (`SMAppService`), default folders, terminal app (constant `TERMINAL_APP`), conversion quality per format.
 7. **Distribution**: app icon, Developer ID signing and notarization (currently ad-hoc), auto-update, crash reporting. Consider bundling precompiled Metal shaders (needs full Xcode on the build machine) instead of runtime shader compilation.
-8. Resolve the frame-pacing finding above; add an e2e scenario that asserts frames per open animation.
+8. Add an e2e assertion on frames per open animation (see the frame-pacing note above).
 9. Accessibility (VoiceOver labels for slices, keyboard-driven mode: Enter on a file to open the wheel, arrows to choose, as the reference product describes), Reduce Motion support (`App::reduce_motion`).
 10. Multi-selection polish: today Convert shows the intersection of options valid for every file and skips nothing; consider skipping files already in the target format.
 

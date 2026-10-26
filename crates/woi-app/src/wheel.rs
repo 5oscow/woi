@@ -11,21 +11,22 @@ use gpui::{
     Background, Context, Path, PathBuilder, Pixels, Render, SharedString, Window, canvas, div,
     point, prelude::*, px,
 };
-use woi_core::Format;
+use woi_core::{Format, Tool};
 
 use crate::controller::{Controller, WheelKind};
 use crate::theme::{self, color};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Slice {
     pub id: SliceId,
     pub label: SharedString,
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SliceId {
     Convert(Format),
+    Tool(Tool),
     Action(FileAction),
 }
 
@@ -69,7 +70,7 @@ impl FileAction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Wheel {
     pub kind: WheelKind,
     pub slices: Vec<Slice>,
@@ -122,134 +123,160 @@ fn slice_description(wheel: &Wheel, index: Option<usize>) -> String {
     match index.and_then(|i| wheel.slices.get(i)) {
         Some(slice) => match &slice.id {
             SliceId::Convert(format) => format!("Convert to {}", format.label()),
+            SliceId::Tool(tool) => tool.description().to_string(),
             SliceId::Action(action) => action.description().to_string(),
         },
         None => kind_title(wheel.kind).to_string(),
     }
 }
 
-// ===== animation =====
+// ===== open/close =====
+//
+// Open and close motion runs on Core Animation (`woi_mac::Panel::reveal` /
+// `dismiss`): gpui draws the wheel once at full size and the render server
+// scales and fades it, glass included, at the display's refresh rate. gpui
+// frames only animate hover.
 
-const OPEN_MS: f32 = 140.0;
-const CLOSE_MS: f32 = 100.0;
+/// Per-open latency stats, logged when the wheel closes.
+#[derive(Default)]
+struct OpenPerf {
+    requested_at: Option<Instant>,
+    shown_at: Option<Instant>,
+    reveal_ms: Option<u128>,
+    /// gpui frames in the first 300 ms after show; the motion itself needs none.
+    app_frames: u32,
+    hover_at: Option<Instant>,
+    hover_n: u32,
+    hover_mean_ms: f64,
+    hover_max_ms: u128,
+}
 
-fn ease_out_cubic(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
+impl OpenPerf {
+    fn frame(&mut self) {
+        if self
+            .shown_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+        {
+            self.app_frames += 1;
+        }
+        if let Some(hover_at) = self.hover_at.take() {
+            let dt = hover_at.elapsed().as_millis();
+            self.hover_n += 1;
+            self.hover_mean_ms += (dt as f64 - self.hover_mean_ms) / self.hover_n as f64;
+            self.hover_max_ms = self.hover_max_ms.max(dt);
+        }
+    }
+
+    fn revealed(&mut self) {
+        self.reveal_ms = self.shown_at.map(|at| at.elapsed().as_millis());
+    }
+
+    fn log(&self) {
+        let Some(shown_at) = self.shown_at else {
+            return;
+        };
+        let request_ms = self
+            .requested_at
+            .map_or(0, |at| shown_at.duration_since(at).as_millis());
+        log::info!(
+            "wheel open perf: detect->show={request_ms}ms show->reveal={}ms app_frames={} hover_mean={:.1}ms hover_max={}ms",
+            self.reveal_ms.unwrap_or(0),
+            self.app_frames,
+            self.hover_mean_ms,
+            self.hover_max_ms,
+        );
+    }
 }
 
 pub struct WheelView {
     pub controller: Rc<RefCell<Controller>>,
-    opened_at: Instant,
-    closing_at: Option<Instant>,
+    /// The native panel whose layer carries the open/close motion.
+    pub panel: Option<Rc<woi_mac::Panel>>,
+    /// Last drawn content. The controller forgets the wheel the moment it
+    /// hides, so this keeps it on screen while the close plays.
+    drawn: Option<(Wheel, Option<usize>)>,
+    reveal_pending: bool,
+    closing: bool,
     hover_grow: f32,
     last_hover: Option<usize>,
     last_frame: Instant,
-    #[allow(clippy::type_complexity)]
-    pub glass: Option<std::rc::Rc<woi_mac::GlassBackdrop>>,
     pub effect_sink: Option<std::rc::Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
-    pub glass_fade: bool,
-    pub perf_detect_ms: Option<u128>,
-    pub perf_open_at: Option<std::time::Instant>,
-    pub perf_frame_at: Option<std::time::Instant>,
-    pub perf_frame_n: u32,
-    pub perf_frame_mean_ms: f64,
-    pub perf_frame_max_ms: u128,
-    pub perf_first_frame_logged: bool,
-    last_first_frame_ms: u128,
-    hover_pending: Option<std::time::Instant>,
-    perf_hover_n: u32,
-    perf_hover_mean_ms: f64,
-    perf_hover_max_ms: u128,
+    perf: OpenPerf,
     #[allow(clippy::type_complexity)]
     pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
-    pub demo_mode: bool,
 }
 
 impl WheelView {
     pub fn new(controller: Rc<RefCell<Controller>>) -> Self {
         WheelView {
             controller,
-            opened_at: Instant::now(),
-            closing_at: None,
+            panel: None,
+            drawn: None,
+            reveal_pending: false,
+            closing: false,
             hover_grow: 0.0,
             last_hover: None,
             last_frame: Instant::now(),
-            glass: None,
             effect_sink: None,
-            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() != Ok("resize"),
-            perf_detect_ms: None,
-            perf_open_at: None,
-            perf_frame_at: None,
-            perf_frame_n: 0,
-            perf_frame_mean_ms: 0.0,
-            perf_frame_max_ms: 0,
-            perf_first_frame_logged: false,
-            last_first_frame_ms: 0,
-            hover_pending: None,
-            perf_hover_n: 0,
-            perf_hover_mean_ms: 0.0,
-            perf_hover_max_ms: 0,
+            perf: OpenPerf::default(),
             demo_quit: None,
-            demo_mode: false,
         }
     }
 
-    #[allow(dead_code)]
-    pub fn dispatch_input(
-        &mut self,
-        input: crate::controller::Input,
-        _cx: &mut Context<Self>,
-    ) -> Vec<crate::controller::Effect> {
-        self.controller.borrow_mut().update(input)
+    /// The panel is already shown (still transparent). Bloom in now if the
+    /// last frame already holds this wheel (the Convert wheel is drawn at
+    /// drag start), otherwise right after the next frame draws it.
+    pub fn reopen(&mut self, requested_at: Option<Instant>) {
+        self.closing = false;
+        self.perf = OpenPerf {
+            requested_at,
+            shown_at: Some(Instant::now()),
+            ..OpenPerf::default()
+        };
+        let drawn = {
+            let controller = self.controller.borrow();
+            controller
+                .wheel()
+                .is_some_and(|wheel| self.drawn == Some((wheel.clone(), controller.hover())))
+        };
+        if drawn {
+            self.reveal();
+        } else {
+            self.reveal_pending = true;
+        }
     }
 
-    pub fn reopen(&mut self) {
-        self.opened_at = Instant::now();
-        self.closing_at = None;
+    /// Safety net for a frame that never comes: never leave a shown wheel invisible.
+    pub fn reveal_if_pending(&mut self) {
+        if self.reveal_pending && !self.closing {
+            log::warn!("wheel reveal forced (no frame)");
+            self.reveal();
+        }
+    }
+
+    fn reveal(&mut self) {
+        self.reveal_pending = false;
+        self.perf.revealed();
+        if let Some(panel) = &self.panel {
+            panel.reveal();
+        }
     }
 
     pub fn begin_close(&mut self) {
-        if self.closing_at.is_none() {
-            self.closing_at = Some(Instant::now());
-            if self.perf_frame_n > 0 {
-                log::info!(
-                    "wheel open perf: detect->show={}ms show->frame={}ms open_anim frames={} mean={:.1}ms max={}ms hover_mean={:.1}ms hover_max={}ms",
-                    self.perf_detect_ms.unwrap_or(0),
-                    self.last_first_frame_ms,
-                    self.perf_frame_n,
-                    self.perf_frame_mean_ms,
-                    self.perf_frame_max_ms,
-                    self.perf_hover_mean_ms,
-                    self.perf_hover_max_ms,
-                );
-            }
+        if std::mem::replace(&mut self.closing, true) {
+            return;
+        }
+        self.reveal_pending = false;
+        self.perf.log();
+        if let Some(panel) = &self.panel {
+            panel.dismiss();
         }
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.closing_at
-            .is_some_and(|instant| instant.elapsed() >= Duration::from_millis(CLOSE_MS as u64))
-    }
-
-    /// Snap all animation state to the end (snapshot rendering).
+    /// Snap hover animation to the end (snapshot rendering).
     #[cfg(feature = "snapshot")]
     pub fn settle(&mut self) {
-        self.opened_at = Instant::now() - Duration::from_secs(1);
-        self.closing_at = None;
         self.hover_grow = 1.0;
-    }
-
-    fn ease(&self) -> (f32, f32) {
-        let open_t =
-            ease_out_cubic((self.opened_at.elapsed().as_secs_f32() * 1000.0 / OPEN_MS).min(1.0));
-        let mut scale = 0.90 + 0.10 * open_t;
-        let mut opacity = open_t;
-        if let Some(closing) = self.closing_at {
-            let close_t = (closing.elapsed().as_secs_f32() * 1000.0 / CLOSE_MS).min(1.0);
-            scale *= 1.0 - 0.04 * close_t;
-            opacity *= 1.0 - close_t;
-        }
-        (scale, opacity)
     }
 
     fn on_mouse_move(
@@ -275,7 +302,7 @@ impl WheelView {
             event.event.position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
             event.event.position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
         );
-        self.hover_pending = Some(std::time::Instant::now());
+        self.perf.hover_at.get_or_insert_with(Instant::now);
         self.dispatch(crate::controller::Input::PointerMoved { offset }, cx);
     }
 
@@ -518,45 +545,23 @@ pub fn mid_angle(count: usize, index: usize) -> f32 {
 
 impl Render for WheelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // frame pacing stats (no allocations)
-        let now = std::time::Instant::now();
-        if let Some(open_at) = self.perf_open_at {
-            if !self.perf_first_frame_logged {
-                self.perf_first_frame_logged = true;
-                let show_to_frame = open_at.elapsed().as_millis();
-                self.last_first_frame_ms = show_to_frame;
-            }
-            if let Some(prev) = self.perf_frame_at {
-                let dt = prev.elapsed().as_millis();
-                if dt > 0 && now.duration_since(open_at).as_millis() <= 220 {
-                    self.perf_frame_n += 1;
-                    self.perf_frame_mean_ms +=
-                        (dt as f64 - self.perf_frame_mean_ms) / self.perf_frame_n as f64;
-                    if dt > self.perf_frame_max_ms {
-                        self.perf_frame_max_ms = dt;
-                    }
-                }
-            }
-            self.perf_frame_at = Some(now);
-        }
-        if let Some(hover_at) = self.hover_pending.take() {
-            let dt = hover_at.elapsed().as_millis();
-            self.perf_hover_n += 1;
-            self.perf_hover_mean_ms +=
-                (dt as f64 - self.perf_hover_mean_ms) / self.perf_hover_n as f64;
-            if dt > self.perf_hover_max_ms {
-                self.perf_hover_max_ms = dt;
-            }
-        }
-        let (wheel, hover) = {
+        self.perf.frame();
+        let current = {
             let controller = self.controller.borrow();
-            match controller.wheel() {
-                Some(wheel) => (wheel.clone(), controller.hover()),
-                None => return div().size_full(),
-            }
+            controller
+                .wheel()
+                .map(|wheel| (wheel.clone(), controller.hover()))
+        };
+        if current.is_some() {
+            self.drawn = current;
+        }
+        let Some((wheel, hover)) = self.drawn.clone() else {
+            return div().size_full();
         };
 
-        let delta = self.last_frame.elapsed().as_secs_f32();
+        // Capped at one frame: after an idle stretch the first hover frame
+        // would otherwise jump straight to the end of the grow animation.
+        let delta = self.last_frame.elapsed().as_secs_f32().min(1.0 / 60.0);
         self.last_frame = Instant::now();
         if hover != self.last_hover {
             if hover.is_some() {
@@ -570,45 +575,28 @@ impl Render for WheelView {
             self.hover_grow = target;
         }
 
-        let (scale, opacity) = self.ease();
-        let animating = self.opened_at.elapsed().as_secs_f32() * 1000.0 < OPEN_MS
-            || (self.closing_at.is_some() && !self.is_closed())
-            || self.hover_grow != target;
-        if animating {
+        if self.hover_grow != target {
             window.request_animation_frame();
+        }
+        if self.reveal_pending && !self.closing {
+            self.reveal();
         }
 
         let center = theme::WINDOW_SIZE / 2.0;
-        if let Some(glass) = &self.glass {
-            // resize: glass disc scales with the open animation; fade: fixed
-            // full-size rect, alpha only (gpui content still scales)
-            let glass_scale = if self.glass_fade { 1.0 } else { scale };
-            let disc = theme::DISC_RADIUS as f64 * glass_scale as f64;
-            glass.set_frame(
-                woi_mac::ScreenRect {
-                    x: (center - theme::DISC_RADIUS * glass_scale) as f64,
-                    y: (center - theme::DISC_RADIUS * glass_scale) as f64,
-                    width: 2.0 * disc,
-                    height: 2.0 * disc,
-                },
-                disc,
-                opacity,
-            );
-        }
         let ink = theme::ink(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ));
         let count = wheel.slices.len();
         let grow = self.hover_grow;
-        let inner_radius = theme::INNER_RADIUS * scale;
-        let outer_radius = theme::OUTER_RADIUS * scale;
+        let inner_radius = theme::INNER_RADIUS;
+        let outer_radius = theme::OUTER_RADIUS;
         let shape = |expand: f32, extra_outer: f32| SectorShape {
             center,
             inner: inner_radius - expand,
             outer: outer_radius + extra_outer + expand,
-            corner: theme::SLICE_CORNER_RADIUS * scale + expand,
-            half_gap: theme::GAP_PT * 0.5 * scale - expand,
+            corner: theme::SLICE_CORNER_RADIUS + expand,
+            half_gap: theme::GAP_PT * 0.5 - expand,
         };
 
         let mut layers: Vec<(Path<Pixels>, Background)> = Vec::new();
@@ -643,7 +631,7 @@ impl Render for WheelView {
         {
             for (expand, alpha) in [(7.0, 0.08), (3.0, 0.16)] {
                 push(
-                    outline_for(index, expand * scale, grow * 8.0),
+                    outline_for(index, expand, grow * 8.0),
                     None,
                     color(ink, alpha * grow).into(),
                 );
@@ -670,23 +658,23 @@ impl Render for WheelView {
         }
 
         push(
-            circle_outline(center, theme::DISC_RADIUS * scale - 0.5),
+            circle_outline(center, theme::DISC_RADIUS - 0.5),
             Some(1.0),
             color(ink, 0.16).into(),
         );
-        let hub_radius = theme::HUB_RADIUS * scale;
+        let hub_radius = theme::HUB_RADIUS;
         push(
             circle_outline(center, hub_radius),
             None,
             color(ink, 0.06).into(),
         );
         push(
-            circle_outline(center, hub_radius + 3.0 * scale),
+            circle_outline(center, hub_radius + 3.0),
             Some(2.0),
             color(ink, 0.70).into(),
         );
 
-        let disc_size = theme::DISC_RADIUS * 2.0 * scale;
+        let disc_size = theme::DISC_RADIUS * 2.0;
         let disc = div()
             .absolute()
             .left(px(center - disc_size / 2.0))
@@ -708,7 +696,7 @@ impl Render for WheelView {
         .absolute()
         .inset_0();
 
-        let label_radius = (theme::INNER_RADIUS + theme::OUTER_RADIUS) / 2.0 * scale;
+        let label_radius = (theme::INNER_RADIUS + theme::OUTER_RADIUS) / 2.0;
         let mut labels = Vec::new();
         for (index, slice) in wheel.slices.iter().enumerate() {
             let hovered = hovered_index == Some(index);
@@ -718,7 +706,7 @@ impl Render for WheelView {
             let (x, y) = (center + radius * angle.sin(), center - radius * angle.cos());
             let base_size = match slice.id {
                 SliceId::Convert(_) => 15.0,
-                SliceId::Action(_) => 12.5,
+                SliceId::Tool(_) | SliceId::Action(_) => 12.5,
             };
             labels.push(
                 div()
@@ -735,16 +723,16 @@ impl Render for WheelView {
                     } else {
                         color(0xffffff, 0.78 + 0.22 * emphasis)
                     })
-                    .text_size(px(base_size * scale * (1.0 + 0.06 * emphasis)))
+                    .text_size(px(base_size * (1.0 + 0.06 * emphasis)))
                     .font_weight(match slice.id {
                         SliceId::Convert(_) => gpui::FontWeight::BOLD,
-                        SliceId::Action(_) => gpui::FontWeight::SEMIBOLD,
+                        SliceId::Tool(_) | SliceId::Action(_) => gpui::FontWeight::SEMIBOLD,
                     })
                     .child(slice.label.clone()),
             );
         }
 
-        let hub_width = hub_radius * 2.0 - 16.0 * scale;
+        let hub_width = hub_radius * 2.0 - 16.0;
         let hub_text = div()
             .absolute()
             .left(px(center - hub_radius))
@@ -754,7 +742,7 @@ impl Render for WheelView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(2.0 * scale))
+            .gap(px(2.0))
             .overflow_hidden()
             .child(
                 div()
@@ -762,8 +750,8 @@ impl Render for WheelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(3.0 * scale))
-                    .text_size(px(9.5 * scale))
+                    .gap(px(3.0))
+                    .text_size(px(9.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if hover.is_some() {
                         color(ink, 0.88)
@@ -792,7 +780,7 @@ impl Render for WheelView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.0 * scale))
+                    .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color(ink, 0.92))
                     .child(wheel.subject.clone()),
@@ -805,7 +793,7 @@ impl Render for WheelView {
                 .top(px(center + (inner_radius + outer_radius) / 2.0 - 4.0))
                 .w(px(210.0))
                 .text_center()
-                .text_size(px(12.0 * scale))
+                .text_size(px(12.0))
                 .text_color(color(ink, 0.70))
                 .child(reason)
         });
@@ -813,7 +801,6 @@ impl Render for WheelView {
         div()
             .relative()
             .size_full()
-            .opacity(opacity)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(disc)
