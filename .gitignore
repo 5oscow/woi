@@ -2,6 +2,5 @@
 target.noindex/
 *.app
 .DS_Store
-.spike-screenshot.png
 .snapshots/
 dist/

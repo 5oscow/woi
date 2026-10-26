@@ -93,10 +93,6 @@ fn ffmpeg_can(from: Format, to: Format) -> bool {
 }
 
 impl Backend for MediaBackend {
-    fn name(&self) -> &'static str {
-        "media"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         from != to && (native(from, to) || (self.ffmpeg.is_some() && ffmpeg_can(from, to)))
     }
@@ -257,7 +253,7 @@ impl<'a> Ffmpeg<'a> {
             if result.is_ok() || matches!(result, Err(Error::Cancelled)) {
                 break;
             }
-            log::info!("ffmpeg plan failed, trying next: {:?}", result);
+            log::info!("ffmpeg plan failed, trying next");
         }
         result
     }

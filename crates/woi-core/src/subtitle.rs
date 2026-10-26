@@ -6,10 +6,6 @@ use crate::format::Format;
 pub(crate) struct SubtitleBackend;
 
 impl Backend for SubtitleBackend {
-    fn name(&self) -> &'static str {
-        "subtitle"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         matches!(from, Format::Srt | Format::Vtt)
             && matches!(to, Format::Srt | Format::Vtt | Format::Txt)

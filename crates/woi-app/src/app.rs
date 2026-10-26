@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ActivationPolicy, App, AsyncApp, Bounds, Context, Point, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, prelude::*, px, size,
+    ActivationPolicy, App, AsyncApp, Bounds, Point, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -25,18 +25,6 @@ use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudView};
 use crate::theme::{self};
 use crate::wheel::FileAction;
 use crate::wheel::WheelView;
-
-pub fn cursor_screen_point(cx: &App) -> ScreenPoint {
-    let cocoa = objc2_app_kit::NSEvent::mouseLocation();
-    let primary_height = cx
-        .primary_display()
-        .map(|display| display.bounds().size.height)
-        .unwrap_or(px(0.));
-    ScreenPoint {
-        x: cocoa.x,
-        y: primary_height.as_f32() as f64 - cocoa.y,
-    }
-}
 
 /// Borderless, click-through popup; `inactive_frame_interval: None` because
 /// these panels are never key, and gpui otherwise caps inactive windows at
@@ -206,7 +194,6 @@ struct Shell {
     engine: Arc<Engine>,
     app_tx: async_channel::Sender<AppMessage>,
     /// When the modifier that opened the wheel arrived (open-latency log).
-    show_requested_at: Cell<Option<Instant>>,
     /// Bumped on every show so a park timer from an earlier close cannot
     /// hide a wheel that was reopened meanwhile.
     wheel_generation: Cell<u64>,
@@ -248,7 +235,6 @@ fn start_shell(cx: &mut App) -> Option<Rc<Shell>> {
         hud_panel,
         engine,
         app_tx,
-        show_requested_at: Cell::new(None),
         wheel_generation: Cell::new(0),
     });
     let looped = Rc::clone(&shell);
@@ -325,7 +311,6 @@ fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
             );
         }
         Input::ModifierPressed { modifier, .. } => {
-            shell.show_requested_at.set(Some(Instant::now()));
             log::info!("modifier pressed: {modifier:?}");
         }
         Input::Dropped { paths, offset } => {
@@ -377,9 +362,8 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                     actual.y
                 );
                 shell.wheel_generation.set(shell.wheel_generation.get() + 1);
-                let requested_at = shell.show_requested_at.take();
                 if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
-                    view.reopen(requested_at);
+                    view.reopen();
                     cx.notify();
                 }) {
                     log::debug!("wheel view update failed: {error}");
@@ -722,10 +706,7 @@ fn install_status_item() -> Option<woi_mac::StatusItem> {
     let item = woi_mac::StatusItem::install(mtm);
     match item.frame() {
         Some((x, y, width, height)) => {
-            log::info!(
-                "status item: installed frame=({x:.0},{y:.0},{width:.0},{height:.0}) image={}",
-                item.image_kind()
-            );
+            log::info!("status item: installed frame=({x:.0},{y:.0},{width:.0},{height:.0})");
             if width <= 0.0 {
                 log::warn!("status item has zero width — likely not visible");
             }
@@ -805,98 +786,6 @@ fn quit_after(cx: &mut App, delay: Duration) {
     .detach();
 }
 
-fn modifier_for(kind: WheelKind) -> Modifier {
-    match kind {
-        WheelKind::Convert => Modifier::Shift,
-        WheelKind::Tools => Modifier::Command,
-        WheelKind::Actions => Modifier::Control,
-    }
-}
-
-/// Debug: open the real wheel at the cursor through the effect path, print
-/// the on-screen motion, then close it.
-pub fn debug_resident_show(kind: WheelKind) {
-    application().run(move |cx: &mut App| {
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-        let Some(shell) = start_shell(cx) else {
-            cx.quit();
-            return;
-        };
-        let files = vec![std::env::temp_dir().join("woi-debug-show.png")];
-        std::fs::write(&files[0], b"x").ok();
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let cursor = cx.update(|cx| cursor_screen_point(cx));
-            dispatch(&shell, Input::DragStarted { files }, cx);
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            dispatch(
-                &shell,
-                Input::ModifierPressed {
-                    modifier: modifier_for(kind),
-                    cursor,
-                },
-                cx,
-            );
-            print_motion("open", &shell, cx).await;
-            let hold_ms: u64 = std::env::var("WOI_DEBUG_HOLD_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1000);
-            let mut dumps = Vec::new();
-            let held = Instant::now();
-            while held.elapsed() < Duration::from_millis(hold_ms) {
-                if hold_ms > 1000 {
-                    dumps.push((held.elapsed().as_millis(), shell.wheel_panel.layer_dump()));
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-            }
-            // print each distinct layer state once, with when it first appeared
-            let mut last = String::new();
-            for (at, dump) in dumps {
-                if dump != last {
-                    println!("layers @{at}ms:\n{dump}");
-                    last = dump;
-                }
-            }
-            dispatch(
-                &shell,
-                Input::ModifierReleased {
-                    modifier: modifier_for(kind),
-                    held: Duration::from_millis(1300),
-                },
-                cx,
-            );
-            print_motion("close", &shell, cx).await;
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-    });
-}
-
-/// Sample the wheel's on-screen (opacity, scale) every 8 ms for 320 ms.
-async fn print_motion(label: &str, shell: &Shell, cx: &mut AsyncApp) {
-    let start = Instant::now();
-    let mut samples = Vec::new();
-    while start.elapsed() < Duration::from_millis(320) {
-        let (opacity, scale) = shell.wheel_panel.presented();
-        samples.push(format!(
-            "{}ms:{opacity:.2}/{scale:.3}",
-            start.elapsed().as_millis()
-        ));
-        cx.background_executor()
-            .timer(Duration::from_millis(8))
-            .await;
-    }
-    println!("motion {label}: {}", samples.join(" "));
-}
-
 /// Debug/e2e: open a wheel for `input`, drop on `slice`, wait for the HUD's
 /// terminal state. Exits 0 on success.
 pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
@@ -919,7 +808,7 @@ pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
                 },
                 cx,
             );
-            let modifier = modifier_for(kind);
+            let modifier = kind.modifier();
             dispatch(&shell, Input::ModifierPressed { modifier, cursor }, cx);
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -998,93 +887,4 @@ pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
         .detach();
     });
     std::process::exit(if success.get() { 0 } else { 1 });
-}
-
-/// Demo: show the HUD in a fabricated state (`progress`, `multi`, `error`, else success).
-pub fn run_demo_hud(preset: &str) {
-    let preset = preset.to_string();
-    application().run(move |cx: &mut App| {
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-        let Some(shell) = start_shell(cx) else {
-            cx.quit();
-            return;
-        };
-        let photo = PathBuf::from("/tmp/photo.heic");
-        let convert = |finish: Input| {
-            vec![
-                Input::DragStarted {
-                    files: vec![photo.clone()],
-                },
-                Input::ModifierPressed {
-                    modifier: Modifier::Shift,
-                    cursor: ScreenPoint::default(),
-                },
-                Input::Dropped {
-                    paths: vec![photo.clone()],
-                    offset: (0.0, -101.0),
-                },
-                finish,
-            ]
-        };
-        let inputs = match preset.as_str() {
-            "progress" => convert(Input::JobProgress {
-                job: 1,
-                fraction: 0.42,
-            }),
-            "multi" => vec![Input::ActionFinished(ActionOutcome::Transferred {
-                verb: TransferVerb::Moved,
-                ok: 3,
-                failed: Vec::new(),
-                destination: PathBuf::from("/Users/x/Documents"),
-            })],
-            "error" => vec![Input::ActionFinished(ActionOutcome::Failed(
-                "decode failed: truncated input".to_string(),
-            ))],
-            _ => convert(Input::JobFinished {
-                job: 1,
-                result: Ok(PathBuf::from("/tmp/photo.webp")),
-            }),
-        };
-        // fabricate state through real inputs, without running effects
-        for input in inputs {
-            shell.controller.borrow_mut().update(input);
-        }
-        shell
-            .hud_panel
-            .show_moved(clamp_hud(cursor_screen_point(cx)));
-        shell
-            .hud
-            .update(cx, |view, _window, cx| {
-                view.reopen();
-                cx.notify();
-            })
-            .ok();
-        quit_after(cx, Duration::from_secs(8));
-    });
-}
-
-/// Demo: open a wheel for `files` at the cursor; drops convert for real,
-/// clicking the hub quits.
-pub fn run_demo(kind: WheelKind, files: Vec<PathBuf>) {
-    application().run(move |cx: &mut App| {
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-        let Some(shell) = start_shell(cx) else {
-            cx.quit();
-            return;
-        };
-        shell
-            .wheel
-            .update(cx, |view, _window, _cx| {
-                view.demo_quit = Some(Box::new(|cx: &mut Context<WheelView>| cx.quit()));
-            })
-            .ok();
-        let cursor = cursor_screen_point(cx);
-        let modifier = modifier_for(kind);
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            dispatch(&shell, Input::DragStarted { files }, cx);
-            dispatch(&shell, Input::ModifierPressed { modifier, cursor }, cx);
-        })
-        .detach();
-        quit_after(cx, Duration::from_secs(30));
-    });
 }

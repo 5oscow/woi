@@ -51,10 +51,6 @@ fn staging_root() -> Option<PathBuf> {
 }
 
 impl Backend for PowerPointBackend {
-    fn name(&self) -> &'static str {
-        "powerpoint"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         self.available && matches!(from, Format::Pptx | Format::Ppt) && to == Format::Pdf
     }

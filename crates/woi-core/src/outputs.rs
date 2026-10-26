@@ -45,7 +45,6 @@ pub(crate) fn curated(input: Format) -> &'static [Format] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use crate::engine::Engine;
 
@@ -86,7 +85,6 @@ mod tests {
 
     #[test]
     fn curated_table_is_used() {
-        let _ = Arc::new(curated(Format::Png));
         assert_eq!(curated(Format::Svg)[0], Format::Png);
     }
 }

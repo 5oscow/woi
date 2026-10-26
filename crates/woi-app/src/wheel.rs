@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use std::path::PathBuf;
 
@@ -20,7 +20,6 @@ use crate::theme::{self, color};
 pub struct Slice {
     pub id: SliceId,
     pub label: SharedString,
-    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,57 +136,6 @@ fn slice_description(wheel: &Wheel, index: Option<usize>) -> String {
 // scales and fades it, glass included, at the display's refresh rate. gpui
 // frames only animate hover.
 
-/// Per-open latency stats, logged when the wheel closes.
-#[derive(Default)]
-struct OpenPerf {
-    requested_at: Option<Instant>,
-    shown_at: Option<Instant>,
-    reveal_ms: Option<u128>,
-    /// gpui frames in the first 300 ms after show; the motion itself needs none.
-    app_frames: u32,
-    hover_at: Option<Instant>,
-    hover_n: u32,
-    hover_mean_ms: f64,
-    hover_max_ms: u128,
-}
-
-impl OpenPerf {
-    fn frame(&mut self) {
-        if self
-            .shown_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
-        {
-            self.app_frames += 1;
-        }
-        if let Some(hover_at) = self.hover_at.take() {
-            let dt = hover_at.elapsed().as_millis();
-            self.hover_n += 1;
-            self.hover_mean_ms += (dt as f64 - self.hover_mean_ms) / self.hover_n as f64;
-            self.hover_max_ms = self.hover_max_ms.max(dt);
-        }
-    }
-
-    fn revealed(&mut self) {
-        self.reveal_ms = self.shown_at.map(|at| at.elapsed().as_millis());
-    }
-
-    fn log(&self) {
-        let Some(shown_at) = self.shown_at else {
-            return;
-        };
-        let request_ms = self
-            .requested_at
-            .map_or(0, |at| shown_at.duration_since(at).as_millis());
-        log::info!(
-            "wheel open perf: detect->show={request_ms}ms show->reveal={}ms app_frames={} hover_mean={:.1}ms hover_max={}ms",
-            self.reveal_ms.unwrap_or(0),
-            self.app_frames,
-            self.hover_mean_ms,
-            self.hover_max_ms,
-        );
-    }
-}
-
 pub struct WheelView {
     pub controller: Rc<RefCell<Controller>>,
     /// The native panel whose layer carries the open/close motion.
@@ -201,9 +149,6 @@ pub struct WheelView {
     last_hover: Option<usize>,
     last_frame: Instant,
     pub effect_sink: Option<std::rc::Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
-    perf: OpenPerf,
-    #[allow(clippy::type_complexity)]
-    pub demo_quit: Option<Box<dyn Fn(&mut Context<Self>)>>,
 }
 
 impl WheelView {
@@ -218,21 +163,14 @@ impl WheelView {
             last_hover: None,
             last_frame: Instant::now(),
             effect_sink: None,
-            perf: OpenPerf::default(),
-            demo_quit: None,
         }
     }
 
     /// The panel is already shown (still transparent). Bloom in now if the
     /// last frame already holds this wheel (the Convert wheel is drawn at
     /// drag start), otherwise right after the next frame draws it.
-    pub fn reopen(&mut self, requested_at: Option<Instant>) {
+    pub fn reopen(&mut self) {
         self.closing = false;
-        self.perf = OpenPerf {
-            requested_at,
-            shown_at: Some(Instant::now()),
-            ..OpenPerf::default()
-        };
         let drawn = {
             let controller = self.controller.borrow();
             controller
@@ -256,7 +194,6 @@ impl WheelView {
 
     fn reveal(&mut self) {
         self.reveal_pending = false;
-        self.perf.revealed();
         if let Some(panel) = &self.panel {
             panel.reveal();
         }
@@ -267,7 +204,6 @@ impl WheelView {
             return;
         }
         self.reveal_pending = false;
-        self.perf.log();
         if let Some(panel) = &self.panel {
             panel.dismiss();
         }
@@ -285,10 +221,7 @@ impl WheelView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let offset = (
-            event.position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
-            event.position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
-        );
+        let offset = center_offset(event.position);
         self.dispatch(crate::controller::Input::PointerMoved { offset }, cx);
     }
 
@@ -298,11 +231,7 @@ impl WheelView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let offset = (
-            event.event.position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
-            event.event.position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
-        );
-        self.perf.hover_at.get_or_insert_with(Instant::now);
+        let offset = center_offset(event.event.position);
         self.dispatch(crate::controller::Input::PointerMoved { offset }, cx);
     }
 
@@ -312,36 +241,11 @@ impl WheelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let position = window.mouse_position();
-        let offset = (
-            position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
-            position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
-        );
+        let offset = center_offset(window.mouse_position());
         self.drop_at(paths.paths().to_vec(), offset, cx);
     }
 
-    fn on_mouse_down(
-        &mut self,
-        event: &gpui::MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.demo_quit.is_none() {
-            return;
-        }
-        let offset = (
-            event.position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
-            event.position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
-        );
-        if hit_test(offset, 1) == Hit::Hub {
-            let quit = self.demo_quit.take();
-            if let Some(quit) = quit {
-                quit(cx);
-            }
-        }
-    }
-
-    /// Same path as `on_drop` — the e2e harness calls this directly.
+    /// Same path as `on_drop`; `--debug-resident-drop` calls it directly.
     pub fn drop_at(&mut self, paths: Vec<PathBuf>, offset: (f32, f32), cx: &mut Context<Self>) {
         let count = self
             .controller
@@ -359,31 +263,32 @@ impl WheelView {
 
     fn dispatch(&mut self, input: crate::controller::Input, cx: &mut Context<Self>) {
         let effects = self.controller.borrow_mut().update(input);
-        if let Some(sink) = self.effect_sink.clone() {
-            let mut notified = false;
-            let mut closed = false;
-            crate::controller::route_effects(
-                effects,
-                &mut || notified = true,
-                &mut || closed = true,
-                sink.as_ref(),
-            );
-            if notified {
-                cx.notify();
-            }
-            if closed {
-                self.begin_close();
-            }
-        } else {
-            for effect in effects {
-                match effect {
-                    crate::controller::Effect::UpdateWheel => cx.notify(),
-                    crate::controller::Effect::HideWheel { .. } => self.begin_close(),
-                    _ => {}
-                }
-            }
+        let Some(sink) = self.effect_sink.clone() else {
+            return;
+        };
+        let mut notified = false;
+        let mut closed = false;
+        crate::controller::route_effects(
+            effects,
+            &mut || notified = true,
+            &mut || closed = true,
+            sink.as_ref(),
+        );
+        if notified {
+            cx.notify();
+        }
+        if closed {
+            self.begin_close();
         }
     }
+}
+
+/// Window position → offset from the wheel's center.
+fn center_offset(position: gpui::Point<Pixels>) -> (f32, f32) {
+    (
+        position.x.as_f32() - theme::WINDOW_SIZE / 2.0,
+        position.y.as_f32() - theme::WINDOW_SIZE / 2.0,
+    )
 }
 
 /// Adaptive arc tessellation (~1.5 pt chord, min 3 segments).
@@ -545,7 +450,6 @@ pub fn mid_angle(count: usize, index: usize) -> f32 {
 
 impl Render for WheelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.perf.frame();
         let current = {
             let controller = self.controller.borrow();
             controller
@@ -626,9 +530,7 @@ impl Render for WheelView {
             );
         }
         let hovered_index = hover.filter(|_| self.hover_grow > 0.0 && count > 0);
-        if let Some(index) = hovered_index
-            && wheel.slices[index].enabled
-        {
+        if let Some(index) = hovered_index {
             for (expand, alpha) in [(7.0, 0.08), (3.0, 0.16)] {
                 push(
                     outline_for(index, expand, grow * 8.0),
@@ -639,9 +541,7 @@ impl Render for WheelView {
         }
         for index in 0..count {
             let hovered = hovered_index == Some(index);
-            let fill: Background = if !wheel.slices[index].enabled {
-                color(ink, 0.03).into()
-            } else if hovered {
+            let fill: Background = if hovered {
                 color(ink, 0.16).into()
             } else {
                 color(ink, 0.06).into()
@@ -802,7 +702,6 @@ impl Render for WheelView {
             .relative()
             .size_full()
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(disc)
             .child(canvas_el)
             .children(labels)

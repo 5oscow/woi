@@ -16,10 +16,6 @@ use crate::format::Format;
 pub(crate) struct SheetBackend;
 
 impl Backend for SheetBackend {
-    fn name(&self) -> &'static str {
-        "sheet"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         use Format::*;
         from != to

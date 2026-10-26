@@ -82,46 +82,6 @@ impl Panel {
         }
     }
 
-    /// (opacity, scale) currently on screen, mid-animation included.
-    pub fn presented(&self) -> (f32, f64) {
-        self.content_layer()
-            .map_or((0.0, 1.0), |layer| presented(&layer))
-    }
-
-    /// Debug: window state plus every layer under the content view (class,
-    /// opacity, running animations, filters), one line per layer.
-    pub fn layer_dump(&self) -> String {
-        let window = &self.window;
-        let mut out = format!(
-            "window alpha={:.2} key={} occlusion={:?}\n",
-            window.alphaValue(),
-            window.isKeyWindow(),
-            window.occlusionState()
-        );
-        if let Some(content) = window.contentView() {
-            for view in content.subviews().iter() {
-                let selector = objc2::sel!(_adaptationDebugDescription);
-                let responds: bool =
-                    unsafe { objc2::msg_send![&*view, respondsToSelector: selector] };
-                if responds {
-                    let description: Option<Retained<NSString>> =
-                        unsafe { objc2::msg_send![&*view, _adaptationDebugDescription] };
-                    out.push_str(&format!(
-                        "glass adaptation: {}\n",
-                        description
-                            .map(|d| d.to_string())
-                            .unwrap_or_default()
-                            .replace('\n', " | ")
-                    ));
-                }
-            }
-        }
-        if let Some(layer) = self.content_layer() {
-            dump(&layer, 0, &mut out);
-        }
-        out
-    }
-
     fn content_layer(&self) -> Option<Retained<CALayer>> {
         let view = self.window.contentView()?;
         view.setWantsLayer(true);
@@ -171,40 +131,4 @@ fn replace(layer: &CALayer, animation: &CABasicAnimation, key: &str, hold: bool)
         animation.setRemovedOnCompletion(false);
     }
     layer.addAnimation_forKey(animation, Some(&NSString::from_str(key)));
-}
-
-fn dump(layer: &CALayer, depth: usize, out: &mut String) {
-    let shown = unsafe { layer.presentationLayer() };
-    let shown = shown.as_deref().unwrap_or(layer);
-    let keys = layer
-        .animationKeys()
-        .map(|keys| {
-            keys.iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    let filters = layer
-        .filters()
-        .map(|filters| format!("{:?}", filters))
-        .unwrap_or_default()
-        .replace('\n', " ");
-    let compositing = layer
-        .compositingFilter()
-        .map(|filter| format!("{filter:?}"))
-        .unwrap_or_default();
-    out.push_str(&format!(
-        "{:indent$}{} opacity={:.3} hidden={} anims=[{keys}] filters={filters} comp={compositing}\n",
-        "",
-        layer.class().name().to_string_lossy(),
-        shown.opacity(),
-        layer.isHidden(),
-        indent = depth * 2
-    ));
-    if let Some(sublayers) = unsafe { layer.sublayers() } {
-        for sublayer in sublayers.iter() {
-            dump(&sublayer, depth + 1, out);
-        }
-    }
 }

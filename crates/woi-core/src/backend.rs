@@ -7,8 +7,6 @@ use crate::format::Format;
 
 /// A conversion provider. Backends are stateless and may run concurrently.
 pub trait Backend: Send + Sync + 'static {
-    /// Short name for logging and debugging.
-    fn name(&self) -> &'static str;
     /// Whether this backend can produce `to` from `from` on this machine.
     fn can_convert(&self, from: Format, to: Format) -> bool;
     /// Convert `input` to `to`, writing the result to `output`.

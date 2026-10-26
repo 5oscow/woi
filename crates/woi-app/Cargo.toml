@@ -17,8 +17,6 @@ woi-core = { path = "../woi-core" }
 woi-mac = { path = "../woi-mac" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "cfb894a5dde8ccf3fba1659164f47fdd1c024e2e", default-features = false }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "cfb894a5dde8ccf3fba1659164f47fdd1c024e2e", features = ["font-kit", "runtime_shaders"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEvent"] }
-objc2-foundation = { version = "0.3.2", default-features = false }
 
 image = { version = "0.25.10", optional = true, default-features = false, features = ["png"] }
 objc2 = "0.6.5"

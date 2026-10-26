@@ -60,12 +60,6 @@ pub struct TextutilBackend {
     available: bool,
 }
 
-impl Default for TextutilBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TextutilBackend {
     pub fn new() -> Self {
         Self {
@@ -75,10 +69,6 @@ impl TextutilBackend {
 }
 
 impl Backend for TextutilBackend {
-    fn name(&self) -> &'static str {
-        "textutil"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         self.available
             && textutil_format(from).is_some()
@@ -104,12 +94,6 @@ pub struct MarkdownBackend {
     textutil: bool,
 }
 
-impl Default for MarkdownBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MarkdownBackend {
     pub fn new() -> Self {
         Self {
@@ -119,10 +103,6 @@ impl MarkdownBackend {
 }
 
 impl Backend for MarkdownBackend {
-    fn name(&self) -> &'static str {
-        "markdown"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         match from {
             Format::Md => {
@@ -167,15 +147,17 @@ impl Backend for MarkdownBackend {
     }
 }
 
-/// Markdown -> rendered HTML (temp file beside `output`) -> textutil `to`.
+/// Markdown -> rendered HTML (temp file beside `output`, named after it so
+/// concurrent jobs never share one) -> textutil `to`.
 pub(crate) fn markdown_via_textutil(
     input: &Path,
     to: Format,
     output: &Path,
     ctl: &Control,
 ) -> Result<(), Error> {
-    let dir = output.parent().unwrap_or_else(|| Path::new("."));
-    let html_path = unique_html_temp(dir);
+    let mut html_path = output.as_os_str().to_owned();
+    html_path.push(".html");
+    let html_path = PathBuf::from(html_path);
     let html = markdown_to_html(&std::fs::read_to_string(input).map_err(Error::Io)?);
     std::fs::write(&html_path, html).map_err(Error::Io)?;
     let result = run_textutil(&html_path, to, output, ctl);
@@ -183,16 +165,6 @@ pub(crate) fn markdown_via_textutil(
         log::debug!("temp html cleanup: {error}");
     }
     result
-}
-
-fn unique_html_temp(dir: &Path) -> PathBuf {
-    for index in 0.. {
-        let candidate = dir.join(format!(".woi-md-{index}.html"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!()
 }
 
 /// Render markdown to a standalone HTML5 document (UTF-8). The title is the
@@ -237,7 +209,6 @@ fn markdown_to_text(markdown: &str) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let mut out = String::new();
     let mut indent = 0usize;
-    let mut pending_item = false;
     for event in Parser::new_ext(markdown, Options::all()) {
         match event {
             Event::Start(Tag::Paragraph) => {
@@ -252,7 +223,6 @@ fn markdown_to_text(markdown: &str) -> String {
             Event::Start(Tag::Item) => {
                 out.push_str(&"  ".repeat(indent));
                 out.push_str("- ");
-                pending_item = false;
             }
             Event::End(TagEnd::Item) => {
                 if !out.ends_with('\n') {
@@ -283,7 +253,6 @@ fn markdown_to_text(markdown: &str) -> String {
                 out.push('\n');
             }
             Event::Text(text) | Event::Code(text) => {
-                let _ = pending_item;
                 out.push_str(&text);
             }
             Event::SoftBreak => out.push(' '),

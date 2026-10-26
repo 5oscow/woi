@@ -1,6 +1,7 @@
 #!/bin/bash
 # woi real-drag e2e: synthetic CGEvents + real NSDraggingSource.
-# usage: scripts/e2e.sh <scenario>  (convert-png|actions-copy-path|cancel-hub|outside|all)
+# usage: scripts/e2e.sh <convert-png|actions-copy-path|cancel-hub|outside|all>
+# Takes over the mouse and keyboard while it runs.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/env.sh"
@@ -28,9 +29,8 @@ assert_nolog() { grep -q "$1" "$MARK.new" && fail "unexpected log line: $1" || t
 run_scenario() {
     local name="$1"; shift
     echo "=== scenario: $name ==="
-   local fixture="$WORK/drop-test.png"
+    local fixture="$WORK/drop-test.png"
     rm -f "$WORK"/*.jpg "$WORK"/*.png "$WORK"/*.pdf
-    export WOI_FIXTURE="$fixture"
     python3 -c 'import zlib,struct
 def chunk(t,d):
     import zlib,struct
@@ -40,7 +40,7 @@ open("'$fixture'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">I
     : > "$MARK"
     grep -c "" "$LOG" 2>/dev/null > "$MARK.prev" || echo 0 > "$MARK.prev"
     FRONT_BEFORE=$(lsappinfo front 2>/dev/null | head -1 | sed 's/.*"//;s/".*//')
-    env WOI_EXIT_AFTER_SECS=25 ${WOI_GLASS_MODE:+WOI_GLASS_MODE="$WOI_GLASS_MODE"} "$WOI" >>"$WORK/woi-stdout.log" 2>&1 &
+    env WOI_EXIT_AFTER_SECS=25 "$WOI" >>"$WORK/woi-stdout.log" 2>&1 &
     local woi_pid=$!
     sleep 2
     "$BIN" "$fixture" "$@" > "$WORK/harness.out" 2>&1 &
@@ -53,29 +53,12 @@ open("'$fixture'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">I
     echo "frontmost: before=${FRONT_BEFORE:-?} after=${front_after:-?}"
 }
 
-scenario="$1"
+scenario="${1:-}"
 case "$scenario" in
-    latency)
-        echo "=== scenario: latency (5 sequential opens, one process) ==="
-        f="$WORK/drop-test.png"
-        rm -f "$WORK"/*.jpg "$WORK"/*.png
-        python3 -c 'import zlib,struct
-def chunk(t,d):
-    return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
-row=b"\x00"+b"".join(bytes((x%3*80,60,90)) for x in range(30))
-open("'$f'","wb").write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",30,30,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(row*30))+chunk(b"IEND",b""))'
-        grep -c "" "$LOG" 2>/dev/null > "$MARK.prev" || echo 0 > "$MARK.prev"
-        env WOI_EXIT_AFTER_SECS=60 ${WOI_GLASS_MODE:+WOI_GLASS_MODE="$WOI_GLASS_MODE"} "$WOI" >>"$WORK/woi-stdout.log" 2>&1 &
-        woi_pid=$!
-        sleep 2
-        for r in 1 2 3 4 5; do
-            "$BIN" "$f" --mod shift --cancel hub > "$WORK/harness.out" 2>&1 || true
-            sleep 1.2
-        done
-        kill $woi_pid 2>/dev/null || true
-        tail -n +$(( $(cat "$MARK.prev") + 1 )) "$LOG" > "$MARK.new"
-        grep "wheel open perf" "$MARK.new" | nl -v1
-        ;;
+    convert-png|actions-copy-path|cancel-hub|outside|all) ;;
+    *) echo "usage: scripts/e2e.sh <convert-png|actions-copy-path|cancel-hub|outside|all>"; exit 2 ;;
+esac
+case "$scenario" in
     convert-png|all)
         run_scenario convert --mod shift --slice 0 --slices 6
         assert_log "drop received: slice=0"

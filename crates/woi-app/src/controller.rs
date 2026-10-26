@@ -1,4 +1,4 @@
-//! Pure functional wheel controller: Inputs in, Effects out. No gpui/AppKit types.
+//! Pure functional wheel controller: Inputs in, Effects out. No gpui types.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +9,8 @@ use woi_mac::{Modifier, ScreenPoint};
 
 use crate::theme::{DROP_GRACE_MS, TAP_MS};
 use crate::wheel::{FileAction, Slice, SliceId, Wheel};
+
+const REVEAL_HINT: &str = "Click to show in Finder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelKind {
@@ -294,7 +296,6 @@ impl Controller {
                         .map(|tool| Slice {
                             id: SliceId::Tool(*tool),
                             label: tool.label().into(),
-                            enabled: true,
                         })
                         .collect(),
                     empty_reason: tools.is_empty().then_some("No tools for these files"),
@@ -308,7 +309,6 @@ impl Controller {
                     .map(|action| Slice {
                         id: SliceId::Action(*action),
                         label: action.label().into(),
-                        enabled: true,
                     })
                     .collect(),
                 empty_reason: None,
@@ -332,7 +332,6 @@ impl Controller {
                             .map(|format| Slice {
                                 id: SliceId::Convert(*format),
                                 label: format.label().into(),
-                                enabled: true,
                             })
                             .collect(),
                         empty_reason: None,
@@ -368,6 +367,8 @@ impl Controller {
                 effects
             }
             Input::ModifierPressed { modifier, cursor } => {
+                // the HUD later appears where the wheel last opened
+                self.last_cursor = cursor;
                 let Some(kind) = wheel_kind(modifier) else {
                     return Vec::new();
                 };
@@ -426,16 +427,8 @@ impl Controller {
                     return Vec::new();
                 };
                 let hover = match crate::wheel::hit_test(offset, open.wheel.slices.len()) {
-                    crate::wheel::Hit::Slice(index)
-                        if open
-                            .wheel
-                            .slices
-                            .get(index)
-                            .is_some_and(|slice| slice.enabled) =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
+                    crate::wheel::Hit::Slice(index) => Some(index),
+                    crate::wheel::Hit::Hub => None,
                 };
                 if hover == open.hover {
                     Vec::new()
@@ -636,17 +629,9 @@ impl Controller {
                 Vec::new()
             };
         }
-        let set = self.job_set.take().unwrap_or_else(|| JobSet {
-            first_job: 0,
-            total: 0,
-            finished: 0,
-            cancelled: 0,
-            fractions: Vec::new(),
-            outputs: Vec::new(),
-            failures: Vec::new(),
-            task: Task::Convert(Format::Png),
-            names: Vec::new(),
-        });
+        let Some(set) = self.job_set.take() else {
+            return Vec::new();
+        };
         if set.cancelled == set.total {
             self.hud = None;
             self.hud_visible = false;
@@ -654,21 +639,15 @@ impl Controller {
         }
         let ok = set.outputs.len();
         let (state, duration) = if ok == set.total {
-            let (title, subtitle) = if set.total == 1 {
-                (
-                    format!("Saved {}", file_name(&set.outputs[0])),
-                    "Click to show in Finder".to_string(),
-                )
+            let title = if set.total == 1 {
+                format!("Saved {}", file_name(&set.outputs[0]))
             } else {
-                (
-                    format!("{} {} files", set.task.past(), set.total),
-                    "Click to show in Finder".to_string(),
-                )
+                format!("{} {} files", set.task.past(), set.total)
             };
             (
                 HudState::Success {
                     title,
-                    subtitle,
+                    subtitle: REVEAL_HINT.to_string(),
                     reveal: set.outputs.clone(),
                 },
                 Duration::from_millis(2400),
@@ -703,29 +682,7 @@ impl Controller {
                 Duration::from_millis(5000),
             )
         };
-        self.hud = Some(state);
-        self.hud_generation += 1;
-        if self.hud_visible {
-            vec![
-                Effect::UpdateHud,
-                Effect::StartHudTimer {
-                    generation: self.hud_generation,
-                    duration,
-                },
-            ]
-        } else {
-            self.hud_visible = true;
-            vec![
-                Effect::ShowHud {
-                    cursor: self.last_cursor,
-                },
-                Effect::UpdateHud,
-                Effect::StartHudTimer {
-                    generation: self.hud_generation,
-                    duration,
-                },
-            ]
-        }
+        self.present_hud(state, duration)
     }
 
     fn action_finished(&mut self, outcome: ActionOutcome) -> Vec<Effect> {
@@ -765,7 +722,7 @@ impl Controller {
                                 ok,
                                 if ok == 1 { "file" } else { "files" }
                             ),
-                            subtitle: "Click to show in Finder".to_string(),
+                            subtitle: REVEAL_HINT.to_string(),
                             reveal: vec![destination],
                         },
                         Duration::from_millis(2400),
@@ -798,28 +755,39 @@ impl Controller {
             ),
             ActionOutcome::Silent => return Vec::new(),
         };
+        self.present_hud(state, duration)
+    }
+
+    /// Show a finished-state HUD (or update the visible one) and arm its
+    /// dismiss timer.
+    fn present_hud(&mut self, state: HudState, duration: Duration) -> Vec<Effect> {
         self.hud = Some(state);
         self.hud_generation += 1;
+        let timer = Effect::StartHudTimer {
+            generation: self.hud_generation,
+            duration,
+        };
         if self.hud_visible {
-            vec![
-                Effect::UpdateHud,
-                Effect::StartHudTimer {
-                    generation: self.hud_generation,
-                    duration,
-                },
-            ]
-        } else {
-            self.hud_visible = true;
-            vec![
-                Effect::ShowHud {
-                    cursor: self.last_cursor,
-                },
-                Effect::UpdateHud,
-                Effect::StartHudTimer {
-                    generation: self.hud_generation,
-                    duration,
-                },
-            ]
+            return vec![Effect::UpdateHud, timer];
+        }
+        self.hud_visible = true;
+        vec![
+            Effect::ShowHud {
+                cursor: self.last_cursor,
+            },
+            Effect::UpdateHud,
+            timer,
+        ]
+    }
+}
+
+impl WheelKind {
+    /// The modifier that opens this wheel (inverse of `wheel_kind`).
+    pub fn modifier(self) -> Modifier {
+        match self {
+            WheelKind::Convert => Modifier::Shift,
+            WheelKind::Tools => Modifier::Command,
+            WheelKind::Actions => Modifier::Control,
         }
     }
 }

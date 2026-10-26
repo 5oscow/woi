@@ -212,12 +212,6 @@ pub fn run(out_dir: &Path) {
         ),
     ];
 
-    let modifier = |kind: &WheelKind| match kind {
-        WheelKind::Convert => Modifier::Shift,
-        WheelKind::Tools => Modifier::Command,
-        WheelKind::Actions => Modifier::Control,
-    };
-
     let mut captured = Vec::new();
     for (name, files, kind, hover_offset) in cases {
         let outputs_fn = if synthetic_cases.contains(&name) {
@@ -231,7 +225,7 @@ pub fn run(out_dir: &Path) {
         )));
         controller.borrow_mut().update(Input::DragStarted { files });
         controller.borrow_mut().update(Input::ModifierPressed {
-            modifier: modifier(&kind),
+            modifier: kind.modifier(),
             cursor,
         });
         if let Some(offset) = hover_offset {

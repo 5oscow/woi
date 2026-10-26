@@ -60,10 +60,6 @@ pub struct InputSample {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("global event monitor could not be installed")]
-    MonitorUnavailable,
-    #[error("the event loop is not running on the main thread")]
-    NotMainThread,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -105,7 +101,7 @@ pub fn sample_input() -> InputSample {
         option: flags.0 & OPTION_MASK != 0,
         command: flags.0 & COMMAND_MASK != 0,
     };
-    let change_count = drag_pasteboard().map(|p| p.changeCount()).unwrap_or(0) as i64;
+    let change_count = drag_pasteboard().changeCount() as i64;
     InputSample {
         primary_button_down: button_down,
         cursor,
@@ -114,16 +110,14 @@ pub fn sample_input() -> InputSample {
     }
 }
 
-fn drag_pasteboard() -> Option<objc2::rc::Retained<NSPasteboard>> {
-    unsafe { Some(NSPasteboard::pasteboardWithName(NSPasteboardNameDrag)) }
+fn drag_pasteboard() -> objc2::rc::Retained<NSPasteboard> {
+    unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) }
 }
 
 /// File paths from the drag pasteboard: `NSFilenamesPboardType` first, then
 /// each item's `public.file-url` (percent-decoded via NSURL.path), deduplicated.
 pub fn read_drag_pasteboard_files() -> Vec<PathBuf> {
-    let Some(pasteboard) = drag_pasteboard() else {
-        return Vec::new();
-    };
+    let pasteboard = drag_pasteboard();
     let type_name = NSString::from_str("NSFilenamesPboardType");
     if let Some(list) = pasteboard.propertyListForType(&type_name) {
         let files = unsafe { objc2::rc::Retained::cast_unchecked::<NSArray<NSString>>(list) };
@@ -151,7 +145,7 @@ pub fn read_drag_pasteboard_files() -> Vec<PathBuf> {
 }
 
 /// `file:///path%20with%20spaces` -> `/path with spaces` (percent-decoded).
-pub fn file_url_path(url: &str) -> Option<PathBuf> {
+fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let after_host = match rest.find('/') {
         Some(index) => &rest[index..],
@@ -211,7 +205,7 @@ enum State {
 
 /// Detects a file drag by watching the drag pasteboard's changeCount while the
 /// primary button is held. Pure logic — no OS calls.
-pub struct DragTracker {
+struct DragTracker {
     state: State,
 }
 
@@ -409,10 +403,6 @@ impl DragMonitor {
             thread: Some(thread),
         })
     }
-
-    pub fn has_global_monitor(&self) -> bool {
-        self.monitor.is_some()
-    }
 }
 
 fn poll_loop(sender: async_channel::Sender<DragEvent>, shared: Arc<(Mutex<Shared>, Condvar)>) {
@@ -480,10 +470,6 @@ pub struct ScreenRect {
     pub width: f64,
     pub height: f64,
 }
-
-/// One level above `NSPopUpMenuWindowLevel` (101): above normal windows, the
-/// Dock, and joined into full-screen Spaces.
-pub const OVERLAY_LEVEL: isize = 102;
 
 /// !Send: wraps the NSWindow (NSPanel) backing a gpui window.
 pub struct Panel {
@@ -553,10 +539,6 @@ impl Panel {
         center
     }
 
-    pub fn hide(&self) {
-        self.window.orderOut(None);
-    }
-
     /// Keep the window ordered-in but invisible and click-through. (An
     /// off-screen origin is clamped back on-screen by AppKit, so alpha is the
     /// only workable park strategy.)
@@ -584,10 +566,6 @@ impl Panel {
         self.window.setIgnoresMouseEvents(true);
     }
 
-    pub fn is_visible(&self) -> bool {
-        self.window.isVisible()
-    }
-
     /// True when the panel is actually shown to the user (alpha > 0.5 and
     /// not click-through) — the park state has alpha 0 + ignoresMouseEvents.
     pub fn is_shown(&self) -> bool {
@@ -597,14 +575,6 @@ impl Panel {
     /// The underlying NSWindow (main thread only).
     pub fn window(&self) -> objc2::rc::Retained<NSWindow> {
         self.window.clone()
-    }
-
-    pub fn level(&self) -> isize {
-        self.window.level()
-    }
-
-    pub fn collection_behavior(&self) -> NSWindowCollectionBehavior {
-        self.window.collectionBehavior()
     }
 }
 

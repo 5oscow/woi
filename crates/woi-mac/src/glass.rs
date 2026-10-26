@@ -124,10 +124,6 @@ impl GlassBackdrop {
             }
         }
     }
-
-    pub fn kind(&self) -> GlassKind {
-        self.kind
-    }
 }
 
 /// Convert window-local top-left rect -> AppKit bottom-left frame.

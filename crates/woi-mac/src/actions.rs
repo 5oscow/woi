@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSPasteboardTypeString, NSSharingService, NSSharingServiceNameSendViaAirDrop, NSWorkspace,
+    NSApplication, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString,
+    NSSharingService, NSSharingServiceNameSendViaAirDrop, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 
@@ -15,23 +15,18 @@ use crate::Error;
 
 const TERMINAL_APP: &str = "Terminal";
 
-/// Newline-joined `text` onto the general pasteboard.
-pub fn copy_text_to_clipboard(_mtm: MainThreadMarker, text: &str) -> usize {
-    let pasteboard = NSPasteboard::generalPasteboard();
-    let string = NSString::from_str(text);
-    pasteboard.clearContents();
-    pasteboard.setString_forType(&string, unsafe { NSPasteboardTypeString });
-    text.len()
-}
-
 /// POSIX paths, newline-joined, to the general pasteboard. Returns count.
-pub fn copy_paths_to_clipboard(mtm: MainThreadMarker, paths: &[PathBuf]) -> usize {
+pub fn copy_paths_to_clipboard(_mtm: MainThreadMarker, paths: &[PathBuf]) -> usize {
     let joined = paths
         .iter()
         .map(|path| path.to_string_lossy())
         .collect::<Vec<_>>()
         .join("\n");
-    copy_text_to_clipboard(mtm, &joined);
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    pasteboard.setString_forType(&NSString::from_str(&joined), unsafe {
+        NSPasteboardTypeString
+    });
     paths.len()
 }
 
@@ -138,13 +133,11 @@ pub fn choose_folder(
         on_done(result);
     });
     panel.beginWithCompletionHandler(&handler);
-    let _ = NSModalResponseCancel;
 }
 
 /// Menu-bar status item; hold the returned value for the process lifetime.
 pub struct StatusItem {
     item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
-    image_kind: &'static str,
 }
 
 impl StatusItem {
@@ -152,7 +145,6 @@ impl StatusItem {
     pub fn install(mtm: MainThreadMarker) -> StatusItem {
         use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength};
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        let mut installed_kind = Some("title");
         if let Some(button) = item.button(mtm) {
             let symbol = NSString::from_str("circle.hexagongrid.fill");
             let fallback = NSString::from_str("square.on.square");
@@ -167,19 +159,12 @@ impl StatusItem {
                     Some(&description),
                 )
             });
-            let image_kind = if let Some(image) = image {
+            if let Some(image) = image {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
-                if symbol.to_string().contains("hexagongrid") {
-                    "circle.hexagongrid.fill"
-                } else {
-                    "square.on.square"
-                }
             } else {
                 button.setTitle(&NSString::from_str("woi"));
-                "title"
-            };
-            installed_kind = Some(image_kind);
+            }
         }
         let menu = NSMenu::new(mtm);
         let version = NSString::from_str(concat!("woi ", env!("CARGO_PKG_VERSION")));
@@ -194,15 +179,7 @@ impl StatusItem {
         unsafe { quit.setAction(Some(objc2::sel!(terminate:))) };
         menu.addItem(&quit);
         item.setMenu(Some(&menu));
-        StatusItem {
-            item,
-            image_kind: installed_kind.unwrap_or("title"),
-        }
-    }
-
-    /// Whether the item is still inserted in the status bar.
-    pub fn is_installed(&self) -> bool {
-        self.item.isVisible()
+        StatusItem { item }
     }
 
     /// The button window's frame in screen coordinates (x, y, w, h).
@@ -216,12 +193,6 @@ impl StatusItem {
             frame.size.width,
             frame.size.height,
         ))
-    }
-
-    /// Which image/title fallback was applied ("circle.hexagongrid.fill",
-    /// "square.on.square", or "title").
-    pub fn image_kind(&self) -> &'static str {
-        self.image_kind
     }
 }
 

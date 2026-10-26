@@ -47,10 +47,6 @@ impl TypesetBackend {
 }
 
 impl Backend for TypesetBackend {
-    fn name(&self) -> &'static str {
-        "typeset"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         use Format::*;
         match (from, to) {

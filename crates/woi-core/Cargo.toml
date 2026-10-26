@@ -13,31 +13,22 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "CFString",
     "CFNumber",
     "CFDictionary",
-    "CFArray",
-    "CFData",
     "CFCGTypes",
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
-    "CGAffineTransform",
     "CGBitmapContext",
-    "CGColor",
     "CGColorSpace",
     "CGContext",
-    "CGDataProvider",
-    "CGGeometry",
     "CGImage",
     "CGPDFDocument",
     "CGPDFPage",
     "CGPDFContext",
-    "CGPDFObject",
-    "CGFont",
 ] }
 objc2-image-io = { version = "0.3.2", default-features = false, features = [
     "std",
     "CGImageDestination",
     "CGImageProperties",
     "CGImageSource",
-    "CGImageMetadata",
     "ImageIOBase",
     "objc2-core-graphics",
 ] }
@@ -47,19 +38,11 @@ webp = { version = "0.3.1", default-features = false }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 libc = "0.2.191"
 pulldown-cmark = { version = "0.13.2", default-features = false, features = ["html"] }
-objc2-pdf-kit = { version = "0.3.1", default-features = false, features = ["PDFDocument", "PDFPage", "PDFSelection", "PDFOutline", "objc2-app-kit"] }
+objc2-pdf-kit = { version = "0.3.1", default-features = false, features = ["PDFDocument", "PDFPage", "objc2-app-kit"] }
 objc2 = { version = "0.6.3", default-features = false }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSAttributedString",
-    "NSData",
-    "NSDictionary",
-    "NSError",
-    "NSGeometry",
-    "NSLocale",
-    "NSRange",
     "NSString",
-    "NSURL",
-    "NSValue",
 ] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "NSAttributedString",
@@ -75,7 +58,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 calamine = { version = "0.37.0", default-features = false }
 encoding_rs = "0.8.42"
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNGenerateForegroundInstanceMaskRequest", "VNObservation", "objc2-core-video", "objc2-core-graphics"] }
-objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2-core-graphics", "CVBase"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVPixelBuffer", "CVReturn", "objc2-core-graphics", "CVBase"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

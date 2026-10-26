@@ -5,7 +5,7 @@ It is a "drag a file, tap a modifier key, a radial wheel appears at the cursor, 
 
 Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). There is no git remote.
 
-## Status (after the third session: motion, Tools wheel, more conversions)
+## Status (after the fourth session: Tools wheel, PowerPoint, cleanup)
 
 Working end to end on the owner's machine (verified live by the owner and by automated real-drag tests):
 
@@ -20,11 +20,11 @@ Working end to end on the owner's machine (verified live by the owner and by aut
 | Menu-bar status item | Icon plus "Quit woi". |
 | App bundle | `scripts/bundle.sh` makes an ad-hoc signed `dist/woi.app` (LSUIElement, no Dock icon). |
 
-**Not built yet** (the wheel shows an empty state or "coming soon" for these): see [Roadmap](#roadmap).
+**Not built yet** (the wheel shows "No conversions available" for these): see [Roadmap](#roadmap).
 
-Verification at handoff: `cargo test --workspace` green (40 woi-app, 86 woi-core, 17 woi-mac), `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `scripts/conversion-matrix.sh` 190 conversions pass, 0 fail (with Homebrew ffmpeg installed). Tools were also run through the real app pipeline with `woi --debug-resident-drop <file> --kind tools --slice N` (no mouse takeover). `scripts/e2e.sh all` was **not** re-run in the second or third session (it takes over the mouse); run it before trusting the wiring changes.
+Verification at handoff: `cargo test --workspace` green (40 woi-app, 85 woi-core, 17 woi-mac), `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `scripts/conversion-matrix.sh` 194 conversions pass, 0 fail (with Homebrew ffmpeg installed). Tools were also run through the real app pipeline with `woi --debug-resident-drop <file> --kind tools --slice N` (no mouse takeover). `scripts/e2e.sh all` was **not** re-run in the second or third session (it takes over the mouse); run it before trusting the wiring changes.
 
-Release sizes: `woi` 8.3 MB (was 9.8), `woi-cli` 2.4 MB (was 4.0), from dropping the `image` and `resvg` crates and a duplicate `zip`.
+Release sizes: `woi` 7.7 MB (was 8.45 MB before the fourth-session cleanup and `lto = "fat"`), `woi-cli` 2.2 MB.
 
 ## Quick start
 
@@ -41,8 +41,8 @@ cargo run -p woi-app --features snapshot -- --snapshot .snapshots   # design PNG
 
 Logs: `~/Library/Logs/woi/woi.log` (resident mode; counts and formats only, no file names). `RUST_LOG=woi=debug` for more.
 
-Dev flags on the `woi` binary: `--demo-wheel <convert|tools|actions> <file>`, `--demo-hud <progress|success|error|multi>`, `--self-check`, `--debug-drag`, `--debug-panel [--debug-panel-autoshow]`, `--debug-resident-show [--actions]` (opens the real wheel at the cursor without moving the mouse and prints the on-screen opacity/scale curve of the open and close), `--debug-resident-drop <file> [--kind actions] [--slice N]`, `--snapshot <dir>` (needs `--features snapshot`).
-Env switches: `WOI_FORCE_POLL=1` (poll-only drag detection), `WOI_GLASS=off` (no native glass, fallback backing), `WOI_GLASS_MODE=resize` (HUD only; default is fade-only), `WOI_GLASS_STYLE=regular` (regular Liquid Glass; the default is the clear style, because regular glass adapts to the backdrop and visibly brightens 2-3 s after the wheel opens), `WOI_EXIT_AFTER_SECS=N` (self-quit, used by e2e).
+Dev flags on the `woi` binary: `--debug-resident-drop <file> [--kind convert|tools|actions] [--slice N]` (one drop through the real app, no mouse takeover), `--snapshot <dir>` (needs `--features snapshot`).
+Env switches: `WOI_FORCE_POLL=1` (poll-only drag detection), `WOI_GLASS=off` (no native glass, fallback backing), `WOI_GLASS_STYLE=regular` (regular Liquid Glass; the default is the clear style, because regular glass adapts to the backdrop and visibly brightens 2-3 s after the wheel opens), `WOI_EXIT_AFTER_SECS=N` (self-quit, used by e2e).
 
 ## Architecture
 
@@ -78,8 +78,8 @@ scripts/          bundle.sh, e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
 
 ### woi-mac (`crates/woi-mac/src`)
 - `woi-mac.rs`: `sample_input()` (CoreGraphics button/cursor/modifier state + drag pasteboard change count, no permission), `DragTracker` (pure state machine, unit tested: a drag starts once the drag pasteboard changes and the cursor has moved 1 px; empty file reads are retried for ~250 ms because the change count can tick before the source writes its URLs; a wheel modifier already down when the drag starts opens the wheel at once), `DragMonitor` (global left-mouse-down `NSEvent` monitor arms a parked poller thread that samples every 4 ms while armed; zero idle cost), `Panel` (NSPanel control: park = alpha 0 + click-through but ordered in, `show_centered_at`, `show_moved`, `hide_moved`, `is_shown`), screen clamping.
-- `motion.rs`: wheel open/close on Core Animation: `Panel::reveal` (0.9 → 1 scale and 0 → 1 opacity on one cubic ease-out, 240 ms), `dismiss` (the exact time-reverse: cubic ease-in back to 0.9 / transparent, 240 ms, held hidden), `conceal`, `presented` (current on-screen opacity/scale). Animates only the window content layer (glass + gpui Metal layer together), scaled about its center, and starts from the current on-screen state, so reopening mid-close is seamless. Honours Reduce Motion (fade only).
-- `glass.rs`: `GlassBackdrop`, native `NSGlassEffectView` (runtime lookup via objc2, honours the user's Clear/Tinted setting automatically), fallback `NSVisualEffectView` with a rounded mask.
+- `motion.rs`: wheel open/close on Core Animation: `Panel::reveal` (0.9 → 1 scale and 0 → 1 opacity on one cubic ease-out, 240 ms), `dismiss` (the exact time-reverse: cubic ease-in back to 0.9 / transparent, 240 ms, held hidden), `conceal`. Animates only the window content layer (glass + gpui Metal layer together), scaled about its center, and starts from the current on-screen state, so reopening mid-close is seamless. Honours Reduce Motion (fade only).
+- `glass.rs`: `GlassBackdrop`, native `NSGlassEffectView` (runtime lookup via objc2; clear style by default, `WOI_GLASS_STYLE=regular` for the regular one), fallback `NSVisualEffectView` with a rounded mask.
 - `actions.rs`: clipboard, Terminal, AirDrop (NSSharingService), reveal in Finder, non-blocking NSOpenPanel folder picker, `StatusItem`.
 
 ### woi-app (`crates/woi-app/src`)
@@ -87,7 +87,7 @@ scripts/          bundle.sh, e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
 - `wheel.rs`: wheel model, geometry (`slice_arc`, `hit_test`, exact rounded annular sectors), `WheelView`.
 - `hud.rs`: `HudView`. `theme.rs`: constants, `color()` helper, `ink()` (white/black following system appearance).
 - `app.rs`: glue. Resident startup, windows (pre-warmed, parked wheel and HUD panels), `execute_effects`, `AppMessage` channel, renderer warm-up, logging, panic hook.
-- `debug.rs` dev modes, `snapshot.rs` feature-gated PNG renderer, `main.rs` flag dispatch.
+- `snapshot.rs` feature-gated PNG renderer, `main.rs` flag dispatch.
 
 ### Flow
 `DragMonitor` (poller thread) → `DragEvent` → `async_channel` → `AppMessage::Ctrl(Input)` → `Controller` → `Effect`s → `execute_effects` (show/park panels, spawn jobs, HUD, actions). View-level events (hover, drop, HUD click) update the controller synchronously and forward non-view effects through `effect_sink` → `AppMessage::Effects`.
@@ -110,7 +110,7 @@ Why it feels instant: the wheel and HUD windows are created at startup and *park
 
 ## Known issues and measurements
 
-- **Wheel open/close motion runs on Core Animation** (`woi-mac/src/motion.rs`), not in gpui: gpui draws the wheel once at full size and the render server scales and fades the window's content layer at the display's refresh rate, so the glass and the content can't drift apart and a busy main thread can't make the animation stutter. The Convert wheel is drawn while hidden at drag start, so Shift starts the motion with 0 ms delay; Command/Control wait for one frame (~2 ms measured) to draw the new wheel first. `wheel open perf` now logs `detect->show`, `show->reveal`, `app_frames` (gpui frames in the first 300 ms, expected 1) and hover latency. Before this, the close was not animated at all: the controller forgets the wheel on hide, so the next frame drew blank content and the glass popped off ~120 ms later. `WheelView` keeps the last drawn wheel on screen for the close.
+- **Wheel open/close motion runs on Core Animation** (`woi-mac/src/motion.rs`), not in gpui: gpui draws the wheel once at full size and the render server scales and fades the window's content layer at the display's refresh rate, so the glass and the content can't drift apart and a busy main thread can't make the animation stutter. The Convert wheel is drawn while hidden at drag start, so Shift starts the motion with 0 ms delay; Command/Control wait for one frame (~2 ms measured) to draw the new wheel first. Before this, the close was not animated at all: the controller forgets the wheel on hide, so the next frame drew blank content and the glass popped off ~120 ms later. `WheelView` keeps the last drawn wheel on screen for the close.
 - gpui's `inactive_frame_interval` (default ~33 ms for windows that are not key) is set to `None` in `popup_options`; it capped the HUD and hover animations at ~30 fps.
 - The HUD still animates in gpui (per-frame opacity + glass `set_frame`); moving it to `Panel::reveal`/`dismiss` would make it match the wheel.
 - **Modifier release**: a quick tap (< `theme::TAP_MS`, 300 ms) opens the wheel and leaves it open (the original "tap a modifier" design, and what `e2e/drag.swift` does with its 60 ms tap). Holding the modifier, then releasing it, closes the wheel (`HideReason::Released`) with the normal close animation; the files and wheel stay in the controller, so pressing again during the same drag reopens it, and a drop that lands during the 240 ms close still converts (people often lift the key a moment before the mouse). The hold time is measured in the app's drag-event loop from the matching press; a modifier already down when the drag started counts as held. Covered by controller tests, not by an e2e scenario.
@@ -118,7 +118,7 @@ Why it feels instant: the wheel and HUD windows are created at startup and *park
 - Dropping onto the wheel shows the system "copy" cursor badge (gpui always returns Copy).
 - AirDrop, Terminal, the folder picker and click-to-reveal are implemented but only exercised by humans (no automated check).
 - Warning HUD state (partial failure) exists in the controller and snapshots; not covered by e2e.
-- Files without a converter (PAGES, KEY, NUMBERS, EPUB, PPTX, PPT) show an empty wheel with "No conversions available".
+- Files without a converter (PAGES, KEY, NUMBERS; PPTX/PPT when PowerPoint is not installed) show an empty wheel with "No conversions available".
 - Without ffmpeg, audio still converts natively, MOV ↔ MP4 goes through `avconvert` (~2 s fixed overhead even for tiny files), and MKV/WebM/AVI inputs get nothing.
 - PDF → DOCX/RTF/ODT keeps text, basic styling and page breaks; it does not rebuild layout, tables or images. HTML → PDF/DOCX takes ~250 ms because `textutil` loads WebKit.
 
@@ -129,16 +129,15 @@ In rough priority order:
 1. **More tools**: crop/trim need a UI beyond a wheel slice; PNG compress needs a quantizer (pngquant-style); video trim; PDF page reorder. The wheel caps at 8 slices (`theme::MAX_SLICES`); an image selection uses 7–8 today.
 2. **Ship ffmpeg**: probe `Contents/Resources/ffmpeg` first in `media.rs::find_tool`, bundle a static LGPL build (libvpx, libopus, lame are fine; avoid GPL x264 or switch MP4 to `h264_videotoolbox`). The owner approved `brew install ffmpeg` for development only.
 3. **More document paths**: PPTX → PDF without PowerPoint (LibreOffice is not installed), KEY, EPUB out, PAGES (only a first-page preview PDF is inside the bundle; real conversion needs Pages or LibreOffice), PDF → XLSX.
-5. **Float** action (always-on-top thumbnail of the file), and QuickLook thumbnails in the HUD.
-6. **Settings window**: remap modifier keys (`Modifier` → wheel kind is a constant today), launch at login (`SMAppService`), default folders, terminal app (constant `TERMINAL_APP`), conversion quality per format.
-7. **Distribution**: app icon, Developer ID signing and notarization (currently ad-hoc), auto-update, crash reporting. Consider bundling precompiled Metal shaders (needs full Xcode on the build machine) instead of runtime shader compilation.
-8. Add an e2e assertion on frames per open animation (see the frame-pacing note above).
-9. Accessibility (VoiceOver labels for slices, keyboard-driven mode: Enter on a file to open the wheel, arrows to choose, as the reference product describes), Reduce Motion support (`App::reduce_motion`).
-10. Multi-selection polish: today Convert shows the intersection of options valid for every file and skips nothing; consider skipping files already in the target format.
+4. **Float** action (always-on-top thumbnail of the file), and QuickLook thumbnails in the HUD.
+5. **Settings window**: remap modifier keys (`Modifier` → wheel kind is a constant today), launch at login (`SMAppService`), default folders, terminal app (constant `TERMINAL_APP`), conversion quality per format.
+6. **Distribution**: app icon, Developer ID signing and notarization (currently ad-hoc), auto-update, crash reporting. Consider bundling precompiled Metal shaders (needs full Xcode on the build machine) instead of runtime shader compilation.
+7. Accessibility (VoiceOver labels for slices, keyboard-driven mode: Enter on a file to open the wheel, arrows to choose, as the reference product describes). The wheel motion already honours Reduce Motion; the HUD's gpui rise does not.
+8. Multi-selection polish: today Convert shows the intersection of options valid for every file and skips nothing; consider skipping files already in the target format.
 
 ## Git
 
-Local only, branch `main`. Commit history is the changelog; each commit message says what and why. `Cargo.lock` is committed. `target.noindex/` (Spotlight-excluded), `.toolchain/`, `dist/`, `.snapshots/` are ignored.
+Local only. `main` plus the `woi-tools-motion` branch (fourth session, not merged yet). Commit history is the changelog; each commit message says what and why. `Cargo.lock` is committed. `target.noindex/` (Spotlight-excluded), `.toolchain/`, `dist/`, `.snapshots/` are ignored.
 
 ## Owner preferences captured during the session
 

@@ -35,9 +35,9 @@ impl ImageIoBackend {
         let mut decodes = probe(false);
         let mut encodes = probe(true);
         decodes.insert(Format::Svg);
-        // GIF/PSD encode exist on macOS but are not useful still-image targets
-        encodes.remove(&Format::Gif);
-        encodes.remove(&Format::Psd);
+        // only targets we can name (GIF/PSD/JXL encoders may exist but are
+        // not offered); WebP goes through libwebp
+        encodes.retain(|format| ENCODE_UTIS.iter().any(|(known, _)| known == format));
         encodes.insert(Format::Webp);
         ImageIoBackend { decodes, encodes }
     }
@@ -66,17 +66,23 @@ fn uti_to_format(uti: &str) -> Option<Format> {
     })
 }
 
-pub(crate) fn format_uti(format: Format) -> &'static str {
-    match format {
-        Format::Jpeg => "public.jpeg",
-        Format::Png => "public.png",
-        Format::Heic => "public.heic",
-        Format::Tiff => "public.tiff",
-        Format::Avif => "public.avif",
-        Format::Bmp => "com.microsoft.bmp",
-        Format::Ico => "com.microsoft.ico",
-        _ => unreachable!("not an ImageIO output format"),
-    }
+/// ImageIO output formats and their UTIs.
+const ENCODE_UTIS: [(Format, &str); 7] = [
+    (Format::Jpeg, "public.jpeg"),
+    (Format::Png, "public.png"),
+    (Format::Heic, "public.heic"),
+    (Format::Tiff, "public.tiff"),
+    (Format::Avif, "public.avif"),
+    (Format::Bmp, "com.microsoft.bmp"),
+    (Format::Ico, "com.microsoft.ico"),
+];
+
+fn format_uti(format: Format) -> &'static str {
+    ENCODE_UTIS
+        .iter()
+        .find(|(known, _)| *known == format)
+        .map(|(_, uti)| *uti)
+        .expect("not an ImageIO output format")
 }
 
 fn probe(destination: bool) -> HashSet<Format> {
@@ -499,10 +505,6 @@ fn rasterize_svg(input: &Path, icon: bool) -> Result<CFRetained<CGImage>, Error>
 }
 
 impl Backend for ImageIoBackend {
-    fn name(&self) -> &'static str {
-        "imageio"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         self.decodes.contains(&from) && self.encodes.contains(&to)
     }

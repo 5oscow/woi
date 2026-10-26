@@ -34,7 +34,6 @@ pub struct HudView {
     opened_at: Instant,
     closing_at: Option<Instant>,
     pub glass: Option<Rc<woi_mac::GlassBackdrop>>,
-    glass_fade: bool,
     pub effect_sink: Option<Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
 }
 
@@ -45,7 +44,6 @@ impl HudView {
             opened_at: Instant::now(),
             closing_at: None,
             glass: None,
-            glass_fade: std::env::var("WOI_GLASS_MODE").as_deref() != Ok("resize"),
             effect_sink: None,
         }
     }
@@ -82,28 +80,22 @@ impl HudView {
             .controller
             .borrow_mut()
             .update(crate::controller::Input::HudClicked);
-        if let Some(sink) = self.effect_sink.clone() {
-            let mut notified = false;
-            let mut closed = false;
-            crate::controller::route_effects(
-                effects,
-                &mut || notified = true,
-                &mut || closed = true,
-                sink.as_ref(),
-            );
-            if notified {
-                cx.notify();
-            }
-            if closed {
-                self.begin_close();
-            }
-        } else {
-            for effect in &effects {
-                if matches!(effect, crate::controller::Effect::HideHud) {
-                    self.begin_close();
-                }
-            }
+        let Some(sink) = self.effect_sink.clone() else {
+            return;
+        };
+        let mut notified = false;
+        let mut closed = false;
+        crate::controller::route_effects(
+            effects,
+            &mut || notified = true,
+            &mut || closed = true,
+            sink.as_ref(),
+        );
+        if notified {
             cx.notify();
+        }
+        if closed {
+            self.begin_close();
         }
     }
 }
@@ -138,13 +130,6 @@ enum Glyph {
     Success,
     Warning,
     Error,
-}
-
-#[derive(Clone, Copy)]
-enum GlyphDetail {
-    Check,
-    Bang,
-    Cross,
 }
 
 fn bang_path(center_x: f32, center_y: f32, size: f32) -> Option<gpui::Path<gpui::Pixels>> {
@@ -236,34 +221,27 @@ impl Render for HudView {
         {
             window.request_animation_frame();
         }
+        // the glass stays put and only fades; the pill rises inside it
         if let Some(glass) = &self.glass {
-            let mut rect = pill_rect();
-            if !self.glass_fade {
-                rect.y += rise as f64;
-            }
-            glass.set_frame(rect, GLASS_RADIUS as f64, opacity);
+            glass.set_frame(pill_rect(), GLASS_RADIUS as f64, opacity);
         }
 
         let ink = theme::ink(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ));
-        let (title, subtitle, is_progress, fraction, glyph_kind) = match &state {
-            HudState::Progress { label, fraction } => (
-                label.clone(),
-                String::new(),
-                true,
-                *fraction,
-                Glyph::Progress,
-            ),
+        let (title, subtitle, fraction, glyph_kind) = match &state {
+            HudState::Progress { label, fraction } => {
+                (label.clone(), String::new(), *fraction, Glyph::Progress)
+            }
             HudState::Success {
                 title, subtitle, ..
-            } => (title.clone(), subtitle.clone(), false, 0.0, Glyph::Success),
+            } => (title.clone(), subtitle.clone(), 0.0, Glyph::Success),
             HudState::Warning {
                 title, subtitle, ..
-            } => (title.clone(), subtitle.clone(), false, 0.0, Glyph::Warning),
+            } => (title.clone(), subtitle.clone(), 0.0, Glyph::Warning),
             HudState::Error { title, message } => {
-                (title.clone(), message.clone(), false, 0.0, Glyph::Error)
+                (title.clone(), message.clone(), 0.0, Glyph::Error)
             }
         };
 
@@ -272,35 +250,25 @@ impl Render for HudView {
             move |bounds, _unit, window, _cx| {
                 let cx = bounds.origin.x.as_f32() + 28.0;
                 let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
-                if is_progress {
-                    if let Some(track) = ring_path(cx, cy, 10.0, 1.0) {
-                        window.paint_path(track, color(ink, 0.14));
+                let (disc_color, detail, detail_color) = match glyph_kind {
+                    Glyph::Progress => {
+                        if let Some(track) = ring_path(cx, cy, 10.0, 1.0) {
+                            window.paint_path(track, color(ink, 0.14));
+                        }
+                        if let Some(arc) = ring_path(cx, cy, 10.0, fraction.max(0.04)) {
+                            window.paint_path(arc, color(theme::ACCENT_CONVERT, 1.0));
+                        }
+                        return;
                     }
-                    if let Some(arc) = ring_path(cx, cy, 10.0, fraction.max(0.04)) {
-                        window.paint_path(arc, color(theme::ACCENT_CONVERT, 1.0));
-                    }
-                } else {
-                    let (disc_color, detail) = match glyph_kind {
-                        Glyph::Success => (0x34D399, GlyphDetail::Check),
-                        Glyph::Warning => (0xFBBF24, GlyphDetail::Bang),
-                        Glyph::Error => (0xF87171, GlyphDetail::Cross),
-                        Glyph::Progress => unreachable!(),
-                    };
-                    if let Some(disc) = disc_path(cx, cy, 11.0) {
-                        window.paint_path(disc, color(disc_color, 1.0));
-                    }
-                    let detail_color = match detail {
-                        GlyphDetail::Check | GlyphDetail::Bang => color(0x0C0C11, 1.0),
-                        GlyphDetail::Cross => color(ink, 1.0),
-                    };
-                    let path = match detail {
-                        GlyphDetail::Check => check_path(cx, cy, 22.0),
-                        GlyphDetail::Bang => bang_path(cx, cy, 22.0),
-                        GlyphDetail::Cross => cross_path(cx, cy, 22.0),
-                    };
-                    if let Some(path) = path {
-                        window.paint_path(path, detail_color);
-                    }
+                    Glyph::Success => (0x34D399, check_path(cx, cy, 22.0), 0x0C0C11),
+                    Glyph::Warning => (0xFBBF24, bang_path(cx, cy, 22.0), 0x0C0C11),
+                    Glyph::Error => (0xF87171, cross_path(cx, cy, 22.0), ink),
+                };
+                if let Some(disc) = disc_path(cx, cy, 11.0) {
+                    window.paint_path(disc, color(disc_color, 1.0));
+                }
+                if let Some(path) = detail {
+                    window.paint_path(path, color(detail_color, 1.0));
                 }
             },
         )

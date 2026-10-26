@@ -22,10 +22,7 @@ else
 fi
 
 VERSION="$(sed -n '/\[workspace.package\]/,/\[/s/^ *version *= *"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -1)"
-if [ -z "$VERSION" ]; then
-    VERSION="$(sed -n '/\[package\]/,/\[/s/^ *version *= *"\([^"]*\)".*/\1/p' "$ROOT/crates/woi-app/Cargo.toml" | head -1)"
-fi
-VERSION="${VERSION:-0.0.0}"
+[ -n "$VERSION" ] || { echo "no [workspace.package] version in Cargo.toml"; exit 1; }
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"

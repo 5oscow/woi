@@ -15,10 +15,6 @@ use crate::format::Format;
 pub(crate) struct ArchiveBackend;
 
 impl Backend for ArchiveBackend {
-    fn name(&self) -> &'static str {
-        "archive"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         matches!(
             from,

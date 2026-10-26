@@ -24,10 +24,6 @@ impl EpubBackend {
 }
 
 impl Backend for EpubBackend {
-    fn name(&self) -> &'static str {
-        "epub"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         self.textutil
             && from == Format::Epub

@@ -26,10 +26,6 @@ const MAX_SIDE: f64 = 12_000.0;
 pub struct PdfBackend;
 
 impl Backend for PdfBackend {
-    fn name(&self) -> &'static str {
-        "pdf"
-    }
-
     fn can_convert(&self, from: Format, to: Format) -> bool {
         match from {
             Format::Pdf => matches!(to, Format::Png | Format::Jpeg | Format::Txt),
@@ -60,7 +56,7 @@ impl Backend for PdfBackend {
         match (from, to) {
             (Format::Pdf, Format::Png | Format::Jpeg) => pdf_to_images(input, to, output, ctl),
             (Format::Pdf, Format::Txt) => pdf_to_text(input, output),
-            (from, Format::Pdf) => image_to_pdf(input, from, output, ctl),
+            (_, Format::Pdf) => image_to_pdf(input, output, ctl),
             _ => Err(Error::Unsupported),
         }
     }
@@ -191,7 +187,7 @@ fn pdf_to_text(input: &Path, output: &Path) -> Result<(), Error> {
     std::fs::write(output, text).map_err(Error::Io)
 }
 
-fn image_to_pdf(input: &Path, _from: Format, output: &Path, ctl: &Control) -> Result<(), Error> {
+fn image_to_pdf(input: &Path, output: &Path, ctl: &Control) -> Result<(), Error> {
     images_to_pdf(&[input.to_path_buf()], output, ctl)
 }
 
@@ -476,8 +472,7 @@ mod tests {
             .unwrap();
         assert!(out.is_file());
         // 4x2px at default 72 dpi -> 4x2pt media box -> ~17x8 px at 300 dpi
-        let (source, image) = validated_source(&out).unwrap();
-        let _ = source;
+        let (_, image) = validated_source(&out).unwrap();
         assert_eq!(
             CGImage::width(Some(&image)),
             (4.0f64 * 300.0 / 72.0).ceil() as usize
@@ -507,8 +502,7 @@ mod tests {
         names.sort();
         assert_eq!(names, ["book 1.png", "book 2.png", "book 3.png"]);
         // 72pt at 300dpi -> 300px
-        let (source, image) = validated_source(&output.join("book 1.png")).unwrap();
-        let _ = source;
+        let (_, image) = validated_source(&output.join("book 1.png")).unwrap();
         assert_eq!(CGImage::width(Some(&image)), 300);
     }
 

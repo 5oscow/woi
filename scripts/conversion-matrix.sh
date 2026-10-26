@@ -4,6 +4,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/env.sh"
+cargo build -p woi-cli --release -q || exit 1
 CLI="$ROOT/target.noindex/release/woi-cli"
 WORK="$ROOT/target.noindex/matrix"
 rm -rf "$WORK"; mkdir -p "$WORK/in"
@@ -52,17 +53,16 @@ for f in base.png base.jpg base.webp base.heic base.tiff base.avif base.bmp samp
     for ext in $opts; do
         lower=$(echo "$ext" | tr 'A-Z' 'a-z')
         case "$lower" in gzip) lower="tar.gz";; esac
-        out="$WORK/out/$f.$lower"; mkdir -p "$WORK/out/$f.$lower.d"
+        mkdir -p "$WORK/out/$f.$lower.d"
         res=$("$CLI" convert "$f" "$lower" --out-dir "$WORK/out/$f.$lower.d" 2>&1); code=$?
         ms=$(echo "$res" | sed -n 's/.* in \([0-9]*\) ms.*/\1/p')
         if [ $code -eq 0 ]; then
             produced=$(ls -A "$WORK/out/$f.$lower.d" | head -1)
-            size=$(du -sk "$WORK/out/$f.$lower.d" | cut -f1)
-            if [ -n "$produced" ] && [ "$size" -ge 0 ]; then pass=$((pass+1)); total_ms=$((total_ms+${ms:-0})); printf "ok   %-18s -> %-7s %5s ms\n" "$f" "$lower" "${ms:-?}"; else fail=$((fail+1)); echo "FAIL (no output) $f -> $lower"; fi
+            if [ -n "$produced" ]; then pass=$((pass+1)); total_ms=$((total_ms+${ms:-0})); printf "ok   %-18s -> %-7s %5s ms\n" "$f" "$lower" "${ms:-?}"; else fail=$((fail+1)); echo "FAIL (no output) $f -> $lower"; fi
         else
             if echo "$res" | grep -q "no selectable text"; then echo "ok   $f -> $lower (expected: no selectable text)"; pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL $f -> $lower: $(echo "$res" | tail -n 1)"; fi
         fi
     done
 done
 echo "matrix: pass=$pass fail=$fail total_ms=$total_ms"
-[ $fail -eq 0 ]
+[ $fail -eq 0 ] && [ $pass -gt 0 ]

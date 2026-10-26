@@ -2,7 +2,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 
 use crate::backend::{Backend, Control, Error};
 use crate::format::{Format, detect};
@@ -38,7 +37,6 @@ pub struct JobHandle {
     /// Stream of [`Progress`] updates; closed after the terminal message.
     pub progress: async_channel::Receiver<Progress>,
     cancel: Arc<AtomicBool>,
-    _thread: Option<JoinHandle<()>>,
 }
 
 impl JobHandle {
@@ -136,7 +134,7 @@ impl Engine {
     ) -> JobHandle {
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::spawn({
+        std::thread::spawn({
             let engine = Arc::clone(self);
             let cancel = Arc::clone(&cancel);
             move || engine.run(work, tx, cancel)
@@ -144,7 +142,6 @@ impl Engine {
         JobHandle {
             progress: rx,
             cancel,
-            _thread: Some(thread),
         }
     }
 
@@ -154,13 +151,9 @@ impl Engine {
         tx: async_channel::Sender<Progress>,
         cancel: Arc<AtomicBool>,
     ) {
-        if let Err(error) = self.permit_tx.send_blocking(()) {
-            log::error!("permit channel closed: {error}");
-            if let Err(send_error) = tx.send_blocking(Progress::Failed("engine shut down".into())) {
-                log::debug!("failure report dropped (handle gone): {send_error}");
-            }
-            return;
-        }
+        // blocks while all slots are taken; never closed (the engine holds
+        // both ends)
+        self.permit_tx.send_blocking(()).ok();
         // backends use AppKit/PDFKit off the main thread: drain their
         // autoreleased objects per job
         let ctl = Control::new(Arc::clone(&cancel), tx.clone());
@@ -288,23 +281,6 @@ fn output_candidate(stem: &str, ext: &str, dir: &Path, index: u32) -> PathBuf {
         format!("{stem} {}{ext}", index + 1)
     };
     dir.join(name)
-}
-
-/// `<stem>.<ext>` beside the input (or in `dir`), with `" 2"`, `" 3"`, …
-/// appended when the name is taken.
-pub fn unique_output_path(input: &Path, ext: &str, dir: Option<&Path>) -> PathBuf {
-    let dir = dir
-        .map(Path::to_path_buf)
-        .or_else(|| input.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let stem = output_stem(input);
-    for index in 0.. {
-        let candidate = output_candidate(&stem, ext, &dir, index);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!()
 }
 
 impl Engine {
@@ -462,35 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn unique_output_path_collisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("photo.png");
-        std::fs::write(&input, b"x").unwrap();
-        assert_eq!(
-            unique_output_path(&input, "jpg", None),
-            dir.path().join("photo.jpg")
-        );
-        std::fs::write(dir.path().join("photo.jpg"), b"").unwrap();
-        std::fs::write(dir.path().join("photo 2.jpg"), b"").unwrap();
-        assert_eq!(
-            unique_output_path(&input, "jpg", None),
-            dir.path().join("photo 3.jpg")
-        );
-    }
-
-    #[test]
-    fn unique_output_path_dir_override_and_no_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let input = dir.path().join("LICENSE");
-        std::fs::write(&input, b"x").unwrap();
-        assert_eq!(
-            unique_output_path(&input, "txt", Some(other.path())),
-            other.path().join("LICENSE.txt")
-        );
-    }
-
-    #[test]
     fn output_stem_tar_gz() {
         assert_eq!(output_stem(Path::new("/a/b/x.tar.gz")), "x");
         assert_eq!(output_stem(Path::new("/a/b/x.png")), "x");
@@ -499,10 +446,6 @@ mod tests {
     struct WriteBackend;
 
     impl Backend for WriteBackend {
-        fn name(&self) -> &'static str {
-            "write-test"
-        }
-
         fn can_convert(&self, from: Format, to: Format) -> bool {
             from == Format::Txt && to == Format::Png
         }
@@ -553,10 +496,6 @@ mod tests {
     struct DirBackend;
 
     impl Backend for DirBackend {
-        fn name(&self) -> &'static str {
-            "dir-test"
-        }
-
         fn can_convert(&self, from: Format, to: Format) -> bool {
             from == Format::Txt && to == Format::Png
         }
@@ -623,10 +562,6 @@ mod tests {
     struct SpinBackend;
 
     impl Backend for SpinBackend {
-        fn name(&self) -> &'static str {
-            "spin"
-        }
-
         fn can_convert(&self, _from: Format, _to: Format) -> bool {
             true
         }
@@ -673,10 +608,6 @@ mod tests {
     struct PanicBackend;
 
     impl Backend for PanicBackend {
-        fn name(&self) -> &'static str {
-            "panic"
-        }
-
         fn can_convert(&self, _from: Format, _to: Format) -> bool {
             true
         }
@@ -756,10 +687,6 @@ mod tests {
     }
 
     impl Backend for SlowBackend {
-        fn name(&self) -> &'static str {
-            "slow"
-        }
-
         fn can_convert(&self, _from: Format, _to: Format) -> bool {
             true
         }

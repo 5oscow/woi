@@ -37,16 +37,16 @@ pub fn copy_into(source: &Path, dest_dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// Move `source` into `dest_dir`. Tries `rename` first; on EXDEV falls back to
-/// copy-then-remove, deleting the partial destination on any copy failure.
+/// Move `source` into `dest_dir`. Tries an exclusive rename first (never
+/// replaces an existing entry); on EXDEV falls back to copy-then-remove,
+/// deleting the partial destination on any copy failure.
 pub fn move_into(source: &Path, dest_dir: &Path) -> Result<PathBuf, Error> {
     validate(source, dest_dir)?;
     if source.parent() == Some(dest_dir) {
         return Err(Error::Backend("already in that folder".to_string()));
     }
-    let destination = next_free_name(dest_dir, source)?;
-    match fs::rename(source, &destination) {
-        Ok(()) => Ok(destination),
+    match rename_unique(source, dest_dir) {
+        Ok(destination) => Ok(destination),
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
             let outcome = copy_into(source, dest_dir);
             match outcome {
@@ -150,12 +150,21 @@ fn reserve_name(dest_dir: &Path, source: &Path) -> Result<PathBuf, Error> {
     unreachable!()
 }
 
-fn next_free_name(dest_dir: &Path, source: &Path) -> Result<PathBuf, Error> {
+/// Rename `source` to the first free candidate name, atomically: RENAME_EXCL
+/// fails with EEXIST instead of replacing an entry created in the meantime.
+fn rename_unique(source: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let (stem, ext) = stem_and_ext(source);
+    let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
     for index in 0.. {
         let candidate = candidate(dest_dir, &stem, &ext, index);
-        if !candidate.symlink_metadata().is_ok() {
+        let to = std::ffi::CString::new(candidate.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
             return Ok(candidate);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
         }
     }
     unreachable!()
@@ -265,6 +274,21 @@ mod tests {
         let source = tmp.path().join("a.txt");
         write(&source, "x");
         assert!(move_into(&source, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn move_never_replaces_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("a.txt");
+        write(&source, "new");
+        let dest = tmp.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        write(&dest.join("a.txt"), "old");
+        let moved = move_into(&source, &dest).unwrap();
+        assert_eq!(moved.file_name().unwrap(), "a 2.txt");
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(moved).unwrap(), "new");
+        assert!(!source.exists());
     }
 
     #[test]

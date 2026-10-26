@@ -1,8 +1,7 @@
-//! woi: resident radial-wheel app + debug harness modes.
+//! woi: resident radial-wheel app (plus snapshot and single-drop dev modes).
 
 mod app;
 mod controller;
-mod debug;
 mod hud;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -10,7 +9,6 @@ mod theme;
 mod wheel;
 
 use controller::WheelKind;
-use std::path::PathBuf;
 
 struct TeeWriter {
     file: Option<std::fs::File>,
@@ -78,27 +76,15 @@ fn main() {
     init_logging(args.is_empty());
     let first = args.first().map(String::as_str);
     match first {
-        Some("--self-check") => debug::self_check(),
-        Some("--debug-drag") => debug::debug_drag(),
-        Some("--debug-panel") => {
-            let autoshow = args.iter().any(|f| f == "--debug-panel-autoshow");
-            debug::debug_panel(autoshow || args.iter().any(|f| f == "--debug-panel-autoshow-loop"));
-        }
         #[cfg(feature = "snapshot")]
         Some("--snapshot") => {
-            let dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.snapshots")
-            });
+            let dir = args
+                .get(1)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.snapshots")
+                });
             snapshot::run(&dir);
-        }
-        Some("--debug-resident-show") => {
-            app::debug_resident_show(if args.iter().any(|a| a == "--actions") {
-                WheelKind::Actions
-            } else if args.iter().any(|a| a == "--tools") {
-                WheelKind::Tools
-            } else {
-                WheelKind::Convert
-            })
         }
         Some("--debug-resident-drop") => {
             let file = args.get(1).expect(
@@ -116,23 +102,11 @@ fn main() {
                 .and_then(|i| args.get(i + 1))
                 .map(String::as_str)
             {
-                Some("actions") => crate::controller::WheelKind::Actions,
-                Some("tools") => crate::controller::WheelKind::Tools,
-                _ => crate::controller::WheelKind::Convert,
-            };
-            app::debug_resident_drop(std::path::PathBuf::from(file), kind, slice);
-        }
-        Some("--demo-hud") => {
-            app::run_demo_hud(args.get(1).map(String::as_str).unwrap_or("success"));
-        }
-        Some("--demo-wheel") => {
-            let kind = match args.get(1).map(String::as_str) {
-                Some("tools") => WheelKind::Tools,
                 Some("actions") => WheelKind::Actions,
+                Some("tools") => WheelKind::Tools,
                 _ => WheelKind::Convert,
             };
-            let files: Vec<PathBuf> = args.iter().skip(2).map(PathBuf::from).collect();
-            app::run_demo(kind, files);
+            app::debug_resident_drop(std::path::PathBuf::from(file), kind, slice);
         }
         _ => app::run_resident(),
     }

@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # woi
 
 Project state, architecture, lessons and roadmap: see [HANDOFF.md](HANDOFF.md).
@@ -32,12 +29,8 @@ you drag a file and tap a modifier. To quit: status item -> **Quit woi**, or
 Dev/debug flags on the `woi` binary:
 
 ```sh
-woi --demo-wheel convert /tmp/photo.png   # show the wheel at the cursor
-woi --demo-wheel actions /tmp/photo.png   # actions wheel (copy/move/terminal/airdrop)
-woi --demo-hud success                    # HUD pill demo (progress|success|error|multi)
-woi --self-check                          # monitor/panel/screen sanity check
-woi --debug-drag                          # print DragEvents live
-woi --debug-panel --debug-panel-autoshow  # panel show/hide test
+woi --debug-resident-drop <file> [--slice N] [--kind convert|tools|actions]
+                                          # drive one drop through the real app
 woi --snapshot .snapshots                 # requires --features snapshot
 ```
 
@@ -46,3 +39,6 @@ woi --snapshot .snapshots                 # requires --features snapshot
 - `crates/woi-core` — conversion engine (no gpui dependency)
 - `crates/woi-mac` — macOS platform glue via objc2 (no gpui dependency)
 - `crates/woi-app` — `woi` binary (gpui + gpui_platform)
+- `crates/woi-cli` — `woi-cli` for converting from the terminal
+- `scripts/` — `bundle.sh` (app bundle), `conversion-matrix.sh` (every
+  offered conversion), `e2e.sh` (real drags; takes over the mouse)
