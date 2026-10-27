@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::archive::{BSDTAR, ensure_safe, unix_to_zip_time, zip_options};
 use crate::backend::{Control, Error};
-use crate::edit::{ImageEdit, compressible, edit_image, remove_background};
+use crate::edit::{ImageEdit, edit_image, remove_background};
 use crate::engine::{Engine, JobHandle, finalize_dir, link_unique, output_stem, remove_path};
 use crate::format::{Category, Format, detect, format_from_name};
 
@@ -228,10 +228,10 @@ impl Engine {
                 if decodable_image(self, format) {
                     tools.push(Tool::RemoveBackground);
                 }
+                if crate::squeeze::can_compress(self, format) {
+                    tools.push(Tool::Compress);
+                }
                 if editable(self, format) {
-                    if compressible(format) {
-                        tools.push(Tool::Compress);
-                    }
                     tools.extend([
                         Tool::HalfSize,
                         Tool::RotateRight,
@@ -300,7 +300,10 @@ fn run_tool(engine: &Engine, job: &ToolJob, ctl: &Control) -> Result<PathBuf, Er
         Tool::Compress if format.category() == Category::Video => {
             (format!("{stem} compressed"), "mp4".to_string())
         }
-        Tool::Compress => (format!("{stem} compressed"), ext),
+        Tool::Compress => (
+            format!("{stem} compressed"),
+            crate::squeeze::output_extension(format).map_or(ext, str::to_string),
+        ),
         Tool::HalfSize => (format!("{stem} half"), ext),
         Tool::RotateRight => (format!("{stem} rotated"), ext),
         Tool::FlipHorizontal => (format!("{stem} flipped"), ext),
@@ -324,7 +327,7 @@ fn run_tool(engine: &Engine, job: &ToolJob, ctl: &Control) -> Result<PathBuf, Er
             (Tool::Compress, Category::Video) => {
                 crate::media::compress_video(ffmpeg(), first, tmp, ctl)
             }
-            (Tool::Compress, _) => image_edit(ImageEdit::Compress, tmp),
+            (Tool::Compress, _) => crate::squeeze::compress_image(first, format, tmp, ctl),
             (Tool::RotateRight, Category::Pdf) => crate::pdf::rotate_pdf(first, tmp, ctl),
             (Tool::RotateRight, _) => image_edit(ImageEdit::RotateRight, tmp),
             (Tool::HalfSize, _) => image_edit(ImageEdit::HalfSize, tmp),
@@ -617,9 +620,9 @@ mod tests {
                 Tool::Zip
             ]
         );
-        // PNG is lossless: no Compress; two images can become one PDF
+        // every image format compresses; two images can become one PDF
         let both = engine.tools_for(&[photo.clone(), graphic.clone()]);
-        assert!(!both.contains(&Tool::Compress));
+        assert!(both.contains(&Tool::Compress));
         assert_eq!(both[0], Tool::CombineToPdf);
         assert_eq!(engine.tools_for(&[folder]), [Tool::Zip]);
         assert_eq!(

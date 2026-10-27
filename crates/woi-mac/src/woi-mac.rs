@@ -474,6 +474,9 @@ pub struct ScreenRect {
 /// !Send: wraps the NSWindow (NSPanel) backing a gpui window.
 pub struct Panel {
     window: objc2::rc::Retained<NSWindow>,
+    /// Content is held hidden by `conceal`: the next motion starts from 0
+    /// whatever the presentation layer reports.
+    concealed: std::cell::Cell<bool>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -486,6 +489,7 @@ impl Panel {
         let view = unsafe { &*(view.as_ptr() as *const NSView) };
         view.window().map(|window| Panel {
             window,
+            concealed: std::cell::Cell::new(false),
             _not_send: std::marker::PhantomData,
         })
     }
@@ -545,10 +549,11 @@ impl Panel {
     pub fn park(&self) {
         self.window.setAlphaValue(0.0);
         self.window.setIgnoresMouseEvents(true);
+        self.conceal();
         self.window.orderFrontRegardless();
     }
 
-    /// Show at `center` without changing ordering (for parked windows).
+    /// Show at `center`, ordering the window in if it was retired.
     pub fn show_moved(&self, center: ScreenPoint) {
         let frame = self.window.frame();
         let primary_height = primary_screen_height();
@@ -558,6 +563,26 @@ impl Panel {
             center.x - frame.size.width / 2.0,
             primary_height - center.y - frame.size.height / 2.0,
         ));
+        if !self.window.isVisible() {
+            self.window.orderFrontRegardless();
+        }
+    }
+
+    /// Take the window off screen entirely. A parked window still counts as
+    /// visible, so gpui keeps its display link ticking; a retired one costs
+    /// nothing while idle. `park` brings it back.
+    pub fn retire(&self) {
+        self.window.orderOut(None);
+    }
+
+    /// Pixels per point of the screen the window is on.
+    pub fn backing_scale(&self) -> f64 {
+        self.window.backingScaleFactor()
+    }
+
+    /// Ordered in (parked or shown), as opposed to retired.
+    pub fn is_ordered_in(&self) -> bool {
+        self.window.isVisible()
     }
 
     /// Parked-position inverse of `show_moved`.

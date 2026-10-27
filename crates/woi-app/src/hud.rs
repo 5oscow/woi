@@ -31,7 +31,8 @@ pub fn pill_rect() -> woi_mac::ScreenRect {
 
 pub struct HudView {
     controller: Rc<RefCell<Controller>>,
-    opened_at: Instant,
+    /// Set by the first frame after `reopen`, so the fade never starts late.
+    opened_at: Option<Instant>,
     closing_at: Option<Instant>,
     pub glass: Option<Rc<woi_mac::GlassBackdrop>>,
     pub effect_sink: Option<Rc<dyn Fn(Vec<crate::controller::Effect>)>>,
@@ -41,7 +42,7 @@ impl HudView {
     pub fn new(controller: Rc<RefCell<Controller>>) -> Self {
         HudView {
             controller,
-            opened_at: Instant::now(),
+            opened_at: None,
             closing_at: None,
             glass: None,
             effect_sink: None,
@@ -49,7 +50,7 @@ impl HudView {
     }
 
     pub fn reopen(&mut self) {
-        self.opened_at = Instant::now();
+        self.opened_at = None;
         self.closing_at = None;
     }
 
@@ -66,7 +67,7 @@ impl HudView {
 
     #[cfg(feature = "snapshot")]
     pub fn settle(&mut self) {
-        self.opened_at = Instant::now() - Duration::from_secs(1);
+        self.opened_at = Some(Instant::now() - Duration::from_secs(1));
         self.closing_at = None;
     }
 
@@ -208,7 +209,8 @@ impl Render for HudView {
         let Some(state) = self.controller.borrow().hud().cloned() else {
             return div().size_full();
         };
-        let open_t = (self.opened_at.elapsed().as_secs_f32() * 1000.0 / ENTRY_MS).min(1.0);
+        let opened_at = *self.opened_at.get_or_insert_with(Instant::now);
+        let open_t = (opened_at.elapsed().as_secs_f32() * 1000.0 / ENTRY_MS).min(1.0);
         let close_t = self
             .closing_at
             .map(|instant| (instant.elapsed().as_secs_f32() * 1000.0 / EXIT_MS).min(1.0))

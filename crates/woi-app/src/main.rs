@@ -108,6 +108,7 @@ fn main() {
             };
             app::debug_resident_drop(std::path::PathBuf::from(file), kind, slice);
         }
+        Some("--debug-motion") => app::debug_motion(),
         _ => app::run_resident(),
     }
 }

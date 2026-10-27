@@ -275,7 +275,7 @@ impl Controller {
         self.open.as_ref().and_then(|open| open.hover)
     }
 
-    #[cfg(test)]
+    /// A drag (or its drop grace) is in progress.
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -352,7 +352,6 @@ impl Controller {
                     effects.push(Effect::HideHud);
                 }
                 // fresh state; wheel opens only when a modifier arrives
-                self.open = None;
                 self.open = Some(Open {
                     kind: WheelKind::Convert,
                     wheel: self.build_wheel(WheelKind::Convert, &files),

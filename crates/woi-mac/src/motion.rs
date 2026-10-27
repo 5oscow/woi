@@ -12,7 +12,7 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D,
-    NSValueCATransform3DAdditions, kCAFillModeForwards,
+    NSValueCATransform3DAdditions, kCAFillModeBackwards, kCAFillModeBoth,
 };
 
 use crate::Panel;
@@ -48,7 +48,11 @@ impl Panel {
         let Some(layer) = self.content_layer() else {
             return;
         };
-        let from = f64::from(presented(&layer).0).clamp(0.0, 1.0);
+        let from = if self.concealed.replace(false) {
+            0.0
+        } else {
+            f64::from(presented(&layer).0).clamp(0.0, 1.0)
+        };
         let seconds = MOTION_SECS * (to - from).abs();
         let timing =
             CAMediaTimingFunction::functionWithControlPoints(curve.0, curve.1, curve.2, curve.3);
@@ -72,14 +76,27 @@ impl Panel {
         }
     }
 
-    /// Hide instantly (no animation) until the next `reveal`.
+    /// Hide instantly (no animation) until the next `reveal`. Committed on
+    /// the spot: window alpha changes reach the screen without waiting for
+    /// the Core Animation transaction, so a pending conceal could otherwise
+    /// let a just-shown window flash its content at full opacity.
     pub fn conceal(&self) {
         if let Some(layer) = self.content_layer() {
             let hidden =
                 CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
             set_values(&hidden, &NSNumber::new_f64(0.0), &NSNumber::new_f64(0.0));
             replace(&layer, &hidden, OPACITY_KEY, true);
+            self.concealed.set(true);
+            objc2_quartz_core::CATransaction::flush();
         }
+    }
+
+    /// Content-layer opacity currently on screen, mid-animation included.
+    /// None while the layer has no on-screen state yet.
+    pub fn presented_opacity(&self) -> Option<f32> {
+        let layer = self.content_layer()?;
+        let shown = unsafe { layer.presentationLayer() }?;
+        Some(shown.opacity())
     }
 
     fn content_layer(&self) -> Option<Retained<CALayer>> {
@@ -125,10 +142,15 @@ fn set_values(animation: &CABasicAnimation, from: &AnyObject, to: &AnyObject) {
 
 /// Add under `key`, replacing whatever animation held that property.
 /// `hold` keeps the end value on screen after the animation finishes.
+/// Swap in `animation` for `key`. It fills backwards too: the render server
+/// may start it a frame after the old one is gone, and in that gap the layer
+/// would otherwise show its model values (fully opaque, full size).
 fn replace(layer: &CALayer, animation: &CABasicAnimation, key: &str, hold: bool) {
     if hold {
-        animation.setFillMode(unsafe { kCAFillModeForwards });
+        animation.setFillMode(unsafe { kCAFillModeBoth });
         animation.setRemovedOnCompletion(false);
+    } else {
+        animation.setFillMode(unsafe { kCAFillModeBackwards });
     }
     layer.addAnimation_forKey(animation, Some(&NSString::from_str(key)));
 }

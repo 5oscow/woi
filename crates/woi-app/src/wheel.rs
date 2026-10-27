@@ -166,10 +166,14 @@ impl WheelView {
         }
     }
 
-    /// The panel is already shown (still transparent). Bloom in now if the
-    /// last frame already holds this wheel (the Convert wheel is drawn at
-    /// drag start), otherwise right after the next frame draws it.
-    pub fn reopen(&mut self) {
+    /// The panel is already shown (still transparent). Bloom in now when
+    /// the window is `live` (on screen for a while, or still closing) and
+    /// its last frame already holds this wheel, as with the Convert wheel
+    /// drawn at drag start. Otherwise the next frame draws the wheel and the
+    /// motion starts on the frame after, once that content is on screen
+    /// (started in the same tick as ordering the window in, the render
+    /// server can restart the motion).
+    pub fn reopen(&mut self, live: bool) {
         self.closing = false;
         let drawn = {
             let controller = self.controller.borrow();
@@ -177,7 +181,7 @@ impl WheelView {
                 .wheel()
                 .is_some_and(|wheel| self.drawn == Some((wheel.clone(), controller.hover())))
         };
-        if drawn {
+        if live && drawn {
             self.reveal();
         } else {
             self.reveal_pending = true;
@@ -482,8 +486,14 @@ impl Render for WheelView {
         if self.hover_grow != target {
             window.request_animation_frame();
         }
+        // Start the motion once this frame is on screen, so its first
+        // instant never shows the previously drawn wheel.
         if self.reveal_pending && !self.closing {
-            self.reveal();
+            cx.on_next_frame(window, |view, _window, _cx| {
+                if view.reveal_pending && !view.closing {
+                    view.reveal();
+                }
+            });
         }
 
         let center = theme::WINDOW_SIZE / 2.0;

@@ -120,13 +120,13 @@ pub(crate) fn cf_url(path: &Path) -> Result<CFRetained<CFURL>, Error> {
     .ok_or_else(|| Error::Backend("could not build file URL".into()))
 }
 
-fn as_cftype<T>(value: &T) -> &CFType {
+pub(crate) fn as_cftype<T>(value: &T) -> &CFType {
     unsafe { &*(value as *const T as *const CFType) }
 }
 
-type Options = CFRetained<CFMutableDictionary<CFString, CFType>>;
+pub(crate) type Options = CFRetained<CFMutableDictionary<CFString, CFType>>;
 
-fn immutable(options: &Options) -> &CFDictionary {
+pub(crate) fn immutable(options: &Options) -> &CFDictionary {
     unsafe { &*(&**options as *const CFMutableDictionary<CFString, CFType> as *const CFDictionary) }
 }
 

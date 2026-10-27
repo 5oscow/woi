@@ -15,6 +15,7 @@ mod pdf;
 mod process;
 mod sheet;
 mod slides;
+mod squeeze;
 mod subtitle;
 mod tools;
 mod typeset;

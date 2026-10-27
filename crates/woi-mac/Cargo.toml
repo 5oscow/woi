@@ -22,7 +22,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSArray", "NSData", "NSEnumerator", "NSString", "NSURL", "NSValue",
 ] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
-    "std", "objc2-core-foundation", "CALayer", "CAAnimation", "CAMediaTiming", "CAMediaTimingFunction", "CATransform3D",
+    "std", "objc2-core-foundation", "CALayer", "CAAnimation", "CAMediaTiming", "CAMediaTimingFunction", "CATransaction", "CATransform3D",
 ] }
 thiserror = "2.0.21"
 

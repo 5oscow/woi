@@ -127,6 +127,7 @@ fn open_wheel_window(
                 handle.update(cx, |_view, _w, cx| cx.notify()).ok();
             });
         }
+        cx.update(|_cx| warm_controller.borrow_mut().update(Input::GraceExpired));
         log::info!("warm-up done in {}ms", t0.elapsed().as_millis());
         // Fixed at the disc: the content layer's motion scales it with the wheel.
         let inset = (theme::WINDOW_SIZE - 2.0 * theme::DISC_RADIUS) as f64 / 2.0;
@@ -142,6 +143,10 @@ fn open_wheel_window(
             },
             theme::DISC_RADIUS as f64,
         );
+        // idle until the first drag (see `Panel::retire`)
+        if !warm_controller.borrow().is_open() && !parked.is_shown() {
+            parked.retire();
+        }
     })
     .detach();
     Some((handle, panel))
@@ -179,6 +184,9 @@ fn open_hud_window(
                     cx.notify();
                 })
                 .ok();
+            if !parked.is_shown() {
+                parked.retire();
+            }
         });
     })
     .detach();
@@ -193,10 +201,12 @@ struct Shell {
     hud_panel: Rc<Panel>,
     engine: Arc<Engine>,
     app_tx: async_channel::Sender<AppMessage>,
-    /// When the modifier that opened the wheel arrived (open-latency log).
     /// Bumped on every show so a park timer from an earlier close cannot
-    /// hide a wheel that was reopened meanwhile.
+    /// hide a wheel (or HUD) that was reopened meanwhile.
     wheel_generation: Cell<u64>,
+    hud_generation: Cell<u64>,
+    /// When the wheel window was last brought back on screen.
+    wheel_parked_at: Cell<Option<Instant>>,
 }
 
 enum AppMessage {
@@ -236,6 +246,8 @@ fn start_shell(cx: &mut App) -> Option<Rc<Shell>> {
         engine,
         app_tx,
         wheel_generation: Cell::new(0),
+        hud_generation: Cell::new(0),
+        wheel_parked_at: Cell::new(None),
     });
     let looped = Rc::clone(&shell);
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -309,6 +321,12 @@ fn dispatch(shell: &Rc<Shell>, input: Input, cx: &mut AsyncApp) {
                 files.len(),
                 extensions(files)
             );
+            // back on screen (transparent) so the wheel is drawn before any
+            // modifier arrives; a closing wheel is left to finish
+            if !shell.wheel_panel.is_ordered_in() {
+                shell.wheel_panel.park();
+                shell.wheel_parked_at.set(Some(Instant::now()));
+            }
         }
         Input::ModifierPressed { modifier, .. } => {
             log::info!("modifier pressed: {modifier:?}");
@@ -347,7 +365,22 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
     for effect in effects {
         match effect {
             Effect::ShowWheel { kind, cursor } => {
+                // A fresh open always plays from fully hidden; only a close
+                // still on screen is reversed from where it is.
+                let closing = shell.wheel_panel.is_shown();
+                if !closing {
+                    shell.wheel_panel.conceal();
+                }
+                let live = closing
+                    || shell
+                        .wheel_parked_at
+                        .get()
+                        .is_some_and(|at| at.elapsed() > Duration::from_millis(50));
+                let scale = shell.wheel_panel.backing_scale();
                 let actual = shell.wheel_panel.show_centered_at(cursor);
+                // moved to a screen with another pixel density: the last
+                // frame no longer fits, wait for the redraw
+                let live = live && shell.wheel_panel.backing_scale() == scale;
                 let slices = shell
                     .controller
                     .borrow()
@@ -363,7 +396,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 );
                 shell.wheel_generation.set(shell.wheel_generation.get() + 1);
                 if let Err(error) = shell.wheel.update(cx, |view, _window, cx| {
-                    view.reopen();
+                    view.reopen(live);
                     cx.notify();
                 }) {
                     log::debug!("wheel view update failed: {error}");
@@ -371,7 +404,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 let wheel = shell.wheel;
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(50))
+                        .timer(Duration::from_millis(250))
                         .await;
                     wheel
                         .update(cx, |view, _window, _cx| view.reveal_if_pending())
@@ -399,7 +432,10 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                         .timer(Duration::from_millis(woi_mac::DISMISS_MS + 20))
                         .await;
                     if shell.wheel_generation.get() == generation {
-                        cx.update(|_cx| shell.wheel_panel.hide_moved());
+                        cx.update(|_cx| {
+                            shell.wheel_panel.hide_moved();
+                            retire_if_idle(&shell);
+                        });
                     }
                 })
                 .detach();
@@ -418,6 +454,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
             Effect::ShowHud { cursor } => {
                 log::info!("hud shown at ({:.0},{:.0})", cursor.x, cursor.y);
                 let centered = clamp_hud(cursor);
+                shell.hud_generation.set(shell.hud_generation.get() + 1);
                 shell.hud_panel.show_moved(centered);
                 if let Err(error) = shell.hud.update(cx, |view, _window, cx| {
                     view.reopen();
@@ -439,12 +476,18 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                 }) {
                     log::debug!("hud close failed: {error}");
                 }
-                let panel = Rc::clone(&shell.hud_panel);
+                let shell = Rc::clone(shell);
+                let generation = shell.hud_generation.get();
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     cx.background_executor()
                         .timer(Duration::from_millis(140))
                         .await;
-                    cx.update(|_cx| panel.hide_moved());
+                    if shell.hud_generation.get() == generation {
+                        cx.update(|_cx| {
+                            shell.hud_panel.hide_moved();
+                            shell.hud_panel.retire();
+                        });
+                    }
                 })
                 .detach();
             }
@@ -593,6 +636,13 @@ fn watch_job(
         cx.update(|_cx| {});
     })
     .detach();
+}
+
+/// Retire the closed wheel once no drag needs it.
+fn retire_if_idle(shell: &Shell) {
+    if !shell.controller.borrow().is_open() && !shell.wheel_panel.is_shown() {
+        shell.wheel_panel.retire();
+    }
 }
 
 fn clamp_hud(cursor: ScreenPoint) -> ScreenPoint {
@@ -887,4 +937,188 @@ pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
         .detach();
     });
     std::process::exit(if success.get() { 0 } else { 1 });
+}
+
+/// Opacity samples of one motion, taken every ~4 ms from the moment it starts.
+async fn sample_motion(shell: &Shell, ms: u64, cx: &mut AsyncApp) -> Vec<(u64, f32)> {
+    let start = Instant::now();
+    let mut samples = Vec::new();
+    while start.elapsed() < Duration::from_millis(ms) {
+        let opacity = cx.update(|_cx| shell.wheel_panel.presented_opacity());
+        if std::env::var_os("WOI_MOTION_TRACE").is_some() && opacity.is_none() {
+            println!(
+                "      no presentation layer at {}ms",
+                start.elapsed().as_millis()
+            );
+        }
+        if let Some(opacity) = opacity {
+            samples.push((start.elapsed().as_millis() as u64, opacity));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(4))
+            .await;
+    }
+    samples
+}
+
+/// Problems with one open (`rising`) or close: a visible first frame, a step
+/// against the direction of travel, or not settling in time.
+fn motion_faults(samples: &[(u64, f32)], rising: bool) -> Vec<String> {
+    let mut faults = Vec::new();
+    let (start, end) = if rising { (0.0, 1.0) } else { (1.0, 0.0) };
+    if let Some(&(_, first)) = samples.first()
+        && (first - start).abs() > 0.15
+    {
+        faults.push(format!("starts at {first:.2}, expected ~{start}"));
+    }
+    for pair in samples.windows(2) {
+        let step = pair[1].1 - pair[0].1;
+        if (rising && step < -0.01) || (!rising && step > 0.01) {
+            faults.push(format!(
+                "reverses at {}ms ({:.2} -> {:.2})",
+                pair[1].0, pair[0].1, pair[1].1
+            ));
+        }
+    }
+    match samples.iter().find(|(_, o)| (o - end).abs() < 0.01) {
+        Some(&(at, _)) if at > 330 => faults.push(format!("settles late at {at}ms")),
+        Some(_) => {}
+        None => faults.push(format!(
+            "never settles (last {:.2})",
+            samples.last().map_or(-1.0, |s| s.1)
+        )),
+    }
+    faults
+}
+
+/// Drives the real wheel window through every open/close situation that
+/// needs no mouse and checks each motion's on-screen opacity curve.
+pub fn debug_motion() {
+    let failed = Rc::new(Cell::new(false));
+    let failed_for_run = Rc::clone(&failed);
+    application().run(move |cx: &mut App| {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let Some(shell) = start_shell(cx) else {
+            cx.quit();
+            return;
+        };
+        let failed = failed_for_run;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let file = std::env::temp_dir().join("woi-motion.png");
+            std::fs::write(&file, b"\x89PNG\r\n\x1a\n").ok();
+            let cursor = cx.update(|_cx| woi_mac::sample_input().cursor);
+            let executor = cx.background_executor().clone();
+            let wait = move |ms: u64| executor.timer(Duration::from_millis(ms));
+            wait(1500).await;
+            let press = |modifier| Input::ModifierPressed { modifier, cursor };
+            let release = |modifier| Input::ModifierReleased {
+                modifier,
+                held: Duration::from_secs(1),
+            };
+            let drag = || Input::DragStarted {
+                files: vec![file.clone()],
+            };
+            // (name, modifier, ms between drag start and press, idle before)
+            let cases = [
+                ("first open after launch", Modifier::Shift, 150, 0),
+                ("second open", Modifier::Shift, 150, 400),
+                ("modifier already down", Modifier::Shift, 0, 400),
+                ("tools wheel", Modifier::Command, 150, 400),
+                ("actions wheel", Modifier::Control, 150, 400),
+                ("after long idle", Modifier::Shift, 150, 3000),
+                ("instant tools", Modifier::Command, 0, 400),
+            ];
+            for (name, modifier, lead, idle) in cases {
+                wait(idle).await;
+                dispatch(&shell, drag(), cx);
+                wait(lead).await;
+                dispatch(&shell, press(modifier), cx);
+                let open = sample_motion(&shell, 400, cx).await;
+                dispatch(&shell, release(modifier), cx);
+                let close = sample_motion(&shell, 400, cx).await;
+                dispatch(&shell, Input::DragEnded, cx);
+                report(name, &open, &close, &failed);
+            }
+            // reopen while the close is still running, then close for good
+            wait(600).await;
+            dispatch(&shell, drag(), cx);
+            wait(150).await;
+            dispatch(&shell, press(Modifier::Shift), cx);
+            sample_motion(&shell, 400, cx).await;
+            dispatch(&shell, release(Modifier::Shift), cx);
+            wait(160).await;
+            dispatch(&shell, press(Modifier::Shift), cx);
+            let reopen = sample_motion(&shell, 400, cx).await;
+            let mid = reopen.first().map_or(0.0, |s| s.1);
+            let mut faults = motion_faults(&reopen, true);
+            faults.retain(|fault| !fault.starts_with("starts at"));
+            if !(0.2..0.95).contains(&mid) {
+                faults.push(format!("reopen began at {mid:.2}, expected mid-close"));
+            }
+            print_result("reopen mid-close", &faults, &failed);
+            dispatch(&shell, release(Modifier::Shift), cx);
+            dispatch(&shell, Input::DragEnded, cx);
+            wait(800).await;
+            let retired = cx.update(|_cx| !shell.wheel_panel.is_ordered_in());
+            print_result(
+                "retired when idle",
+                &if retired {
+                    vec![]
+                } else {
+                    vec!["still ordered in".into()]
+                },
+                &failed,
+            );
+            std::fs::remove_file(&file).ok();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    std::process::exit(if failed.get() { 1 } else { 0 });
+}
+
+fn report(name: &str, open: &[(u64, f32)], close: &[(u64, f32)], failed: &Cell<bool>) {
+    if std::env::var_os("WOI_MOTION_TRACE").is_some() {
+        let curve = |samples: &[(u64, f32)]| {
+            samples
+                .iter()
+                .step_by(4)
+                .map(|(at, opacity)| format!("{at}:{opacity:.2}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let moves = open.iter().find(|(_, o)| *o > 0.0).map_or(0, |s| s.0);
+        println!(
+            "      open  {}\n      close {}\n      open starts moving at {moves}ms",
+            curve(open),
+            curve(close)
+        );
+    }
+    let mut faults: Vec<String> = motion_faults(open, true)
+        .into_iter()
+        .map(|fault| format!("open {fault}"))
+        .collect();
+    faults.extend(
+        motion_faults(close, false)
+            .into_iter()
+            .map(|fault| format!("close {fault}")),
+    );
+    if !faults.is_empty() && std::env::var_os("WOI_MOTION_TRACE").is_some() {
+        let early: Vec<String> = open
+            .iter()
+            .take_while(|(at, _)| *at < 100)
+            .map(|(at, opacity)| format!("{at}:{opacity:.2}"))
+            .collect();
+        println!("      early open {}", early.join(" "));
+    }
+    print_result(name, &faults, failed);
+}
+
+fn print_result(name: &str, faults: &[String], failed: &Cell<bool>) {
+    if faults.is_empty() {
+        println!("ok    {name}");
+    } else {
+        failed.set(true);
+        println!("FAIL  {name}: {}", faults.join("; "));
+    }
 }

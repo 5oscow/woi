@@ -26,14 +26,6 @@ pub(crate) enum ImageEdit {
     StripMetadata,
 }
 
-/// Lossy formats the Compress tool re-encodes.
-pub(crate) fn compressible(format: Format) -> bool {
-    matches!(
-        format,
-        Format::Jpeg | Format::Heic | Format::Webp | Format::Avif
-    )
-}
-
 /// Quality used by Compress (0–1); the conversion default for JPEG is 0.9.
 const COMPRESS_QUALITY: f32 = 0.6;
 
