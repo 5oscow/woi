@@ -135,6 +135,8 @@ pub fn choose_folder(
     panel.beginWithCompletionHandler(&handler);
 }
 
+const MENU_BAR_ICON: &[u8] = include_bytes!("../../../assets/woi-menubar.svg");
+
 /// Menu-bar status item; hold the returned value for the process lifetime.
 pub struct StatusItem {
     item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
@@ -146,20 +148,12 @@ impl StatusItem {
         use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength};
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
-            let symbol = NSString::from_str("circle.hexagongrid.fill");
-            let fallback = NSString::from_str("square.on.square");
-            let description = NSString::from_str("woi");
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &symbol,
-                Some(&description),
-            )
-            .or_else(|| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &fallback,
-                    Some(&description),
-                )
-            });
+            // the woi wheel mark, drawn as a template so it follows the menu bar
+            let data = objc2_foundation::NSData::with_bytes(MENU_BAR_ICON);
+            let image = NSImage::initWithData(objc2::AnyThread::alloc(), &data);
             if let Some(image) = image {
+                image.setSize(objc2_foundation::NSSize::new(18.0, 18.0));
+                image.setAccessibilityDescription(Some(&NSString::from_str("woi")));
                 image.setTemplate(true);
                 button.setImage(Some(&image));
             } else {

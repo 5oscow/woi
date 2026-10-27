@@ -25,7 +25,8 @@ VERSION="$(sed -n '/\[workspace.package\]/,/\[/s/^ *version *= *"\([^"]*\)".*/\1
 [ -n "$VERSION" ] || { echo "no [workspace.package] version in Cargo.toml"; exit 1; }
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$ROOT/assets/woi.icns" "$APP/Contents/Resources/woi.icns"
 cp "$ROOT/target.noindex/$PROFILE/woi" "$APP/Contents/MacOS/woi"
 chmod +x "$APP/Contents/MacOS/woi"
 
@@ -38,6 +39,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>woi</string>
     <key>CFBundleDisplayName</key><string>woi</string>
     <key>CFBundleExecutable</key><string>woi</string>
+    <key>CFBundleIconFile</key><string>woi</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>

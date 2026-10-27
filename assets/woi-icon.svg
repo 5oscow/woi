@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="slice" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="924">
+<stop offset="0" stop-color="#6E64C8"/><stop offset="1" stop-color="#3A3380"/></linearGradient>
+<linearGradient id="accent" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="316">
+<stop offset="0" stop-color="#C2B8FF"/><stop offset="1" stop-color="#7A69FF"/></linearGradient>
+<linearGradient id="hub" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E4E0FF"/></linearGradient>
+</defs>
+<path d="M319.12 147.94 A412 412 0 0 1 704.88 147.94 L596.74 335.26 A196 196 0 0 0 427.26 335.26 Z" fill="url(#accent)"/>
+<path d="M730.85 162.93 A412 412 0 0 1 923.73 497.00 L707.43 497.01 A196 196 0 0 0 622.69 350.25 Z" fill="url(#slice)"/>
+<path d="M923.73 527.00 A412 412 0 0 1 730.85 861.07 L622.69 673.75 A196 196 0 0 0 707.43 526.99 Z" fill="url(#slice)"/>
+<path d="M704.88 876.06 A412 412 0 0 1 319.12 876.06 L427.26 688.74 A196 196 0 0 0 596.74 688.74 Z" fill="url(#slice)"/>
+<path d="M293.15 861.07 A412 412 0 0 1 100.27 527.00 L316.57 526.99 A196 196 0 0 0 401.31 673.75 Z" fill="url(#slice)"/>
+<path d="M100.27 497.00 A412 412 0 0 1 293.15 162.93 L401.31 350.25 A196 196 0 0 0 316.57 497.01 Z" fill="url(#slice)"/>
+<circle cx="512" cy="512" r="150" fill="url(#hub)"/>
+</svg>
