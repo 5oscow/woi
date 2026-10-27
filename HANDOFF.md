@@ -3,7 +3,7 @@
 Closed-source (`publish = false`, no license file), macOS-only (Apple Silicon, macOS 13+), written in Rust on GPUI.
 It is a "drag a file, tap a modifier key, a radial wheel appears at the cursor, drop on a slice" utility, inspired by the *idea* of Tangerine for Mac. No Tangerine code, assets, icon or wording is used.
 
-Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). There is no git remote.
+Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). GitHub: private repo `sirrayi/woi` (remote `origin`).
 
 ## Status (after the fourth session: Tools wheel, PowerPoint, cleanup)
 
@@ -137,7 +137,7 @@ In rough priority order:
 
 ## Git
 
-Local only. `main` plus the `woi-tools-motion` branch (fourth session, not merged yet). Commit history is the changelog; each commit message says what and why. `Cargo.lock` is committed. `target.noindex/` (Spotlight-excluded), `.toolchain/`, `dist/`, `.snapshots/` are ignored.
+Private GitHub repo `sirrayi/woi` (`origin`). `main` plus the `woi-tools-motion` branch (fourth session, not merged yet). Commit history is the changelog; each commit message says what and why. `Cargo.lock` is committed. `target.noindex/` (Spotlight-excluded), `.toolchain/`, `dist/`, `.snapshots/` are ignored.
 
 ## Owner preferences captured during the session
 
