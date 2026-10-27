@@ -18,19 +18,19 @@ def wheel(cx, cy, r_in, r_out, gap, n=6):
     span = 2 * math.pi / n
     return [sector(cx, cy, r_in, r_out, i * span - span / 2, i * span + span / 2, gap) for i in range(n)]
 
-# App icon, 1024 canvas: the wheel alone, filling the 824 pt icon grid
-s = wheel(512, 512, 196, 412, 30)
+# App icon, 1024 canvas: the wheel alone, at half the 824 pt icon grid
+s = wheel(512, 512, 98, 206, 15)
 app = f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
 <defs>
-<linearGradient id="slice" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="924">
+<linearGradient id="slice" gradientUnits="userSpaceOnUse" x1="0" y1="306" x2="0" y2="718">
 <stop offset="0" stop-color="#6E64C8"/><stop offset="1" stop-color="#3A3380"/></linearGradient>
-<linearGradient id="accent" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="316">
+<linearGradient id="accent" gradientUnits="userSpaceOnUse" x1="0" y1="306" x2="0" y2="414">
 <stop offset="0" stop-color="#C2B8FF"/><stop offset="1" stop-color="#7A69FF"/></linearGradient>
 <linearGradient id="hub" x1="0" y1="0" x2="0" y2="1">
 <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E4E0FF"/></linearGradient>
 </defs>
 ''' + "\n".join(f'<path d="{d}" fill="{"url(#accent)" if i == 0 else "url(#slice)"}"/>' for i, d in enumerate(s)) + '''
-<circle cx="512" cy="512" r="150" fill="url(#hub)"/>
+<circle cx="512" cy="512" r="75" fill="url(#hub)"/>
 </svg>
 '''
 open(f"{out}/woi-icon.svg", "w").write(app)
