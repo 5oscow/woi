@@ -56,6 +56,15 @@ impl GlassBackdrop {
                 if has_style {
                     let () = msg_send![&*view, setStyle: if regular { 0isize } else { 1isize }];
                 }
+                // Glass is subdued while woi isn't the active app, which is
+                // always when the wheel opens. Holding a drag over the wheel
+                // lets macOS activate woi after a few seconds, and the glass
+                // would brighten mid-drag; pin the subdued look (1) instead.
+                let has_subdued: bool =
+                    msg_send![&*view, respondsToSelector: objc2::sel!(set_subduedState:)];
+                if has_subdued {
+                    let () = msg_send![&*view, set_subduedState: 1isize];
+                }
                 view
             };
             view.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::empty());
