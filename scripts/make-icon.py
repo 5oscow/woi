@@ -36,10 +36,10 @@ app = f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" vie
 open(f"{out}/woi-icon.svg", "w").write(app)
 
 # Menu-bar template: monochrome, 18 pt box
-m = wheel(9, 9, 4.1, 8.4, 1.3)
+m = wheel(9, 9, 2.05, 4.2, 0.65)  # half size, centred in the 18 pt box
 bar = '''<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
 ''' + "\n".join(f'<path d="{d}" fill="#000000"/>' for d in m) + '''
-<circle cx="9" cy="9" r="2.6" fill="#000000"/>
+<circle cx="9" cy="9" r="1.3" fill="#000000"/>
 </svg>
 '''
 open(f"{out}/woi-menubar.svg", "w").write(bar)
