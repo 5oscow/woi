@@ -94,6 +94,7 @@ fn open_wheel_window(
         .ok();
     cx.spawn(async move |cx: &mut AsyncApp| {
         parked.configure_overlay();
+        parked.set_shadow(true);
         parked.park();
         parked.conceal();
         let t0 = Instant::now();

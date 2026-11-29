@@ -260,11 +260,7 @@ impl Render for HomeView {
             .rounded(px(HOME_RADIUS))
             // a faint tint over the glass so text stays readable on busy
             // wallpapers
-            .bg(if dark {
-                color(0x000000, 0.30)
-            } else {
-                color(0xFFFFFF, 0.45)
-            })
+            .bg(theme::glass_tint(dark))
             .child(header)
             .child(div().flex().flex_row().gap(px(CARD_GAP)).children(cards))
             .child(footer)

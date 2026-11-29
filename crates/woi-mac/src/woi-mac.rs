@@ -514,6 +514,12 @@ impl Panel {
         );
     }
 
+    /// The soft drop shadow macOS draws under the window's visible content
+    /// (the same one the woi menu has).
+    pub fn set_shadow(&self, shadow: bool) {
+        self.window.setHasShadow(shadow);
+    }
+
     /// Position the window fully inside the screen containing `desired_center`
     /// and order it front. Returns the actual wheel center (CG coordinates).
     pub fn show_centered_at(&self, desired_center: ScreenPoint) -> ScreenPoint {

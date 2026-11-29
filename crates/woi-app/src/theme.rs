@@ -26,6 +26,18 @@ pub fn color(rgb24: u32, alpha: f32) -> Rgba {
     }
 }
 
+/// The tint laid over the native Liquid Glass on every woi surface (the
+/// woi menu and the wheel), so they read as the same material: a dark veil in
+/// Dark Mode, a light one in Light Mode. Keeps text legible on busy
+/// wallpapers without hiding the glass.
+pub fn glass_tint(dark: bool) -> Rgba {
+    if dark {
+        color(0x000000, 0.30)
+    } else {
+        color(0xFFFFFF, 0.45)
+    }
+}
+
 /// Ink colour for the current appearance: white on dark, black on light.
 pub fn ink(dark: bool) -> u32 {
     if dark { 0xFFFFFF } else { 0x000000 }

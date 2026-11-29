@@ -497,10 +497,11 @@ impl Render for WheelView {
         }
 
         let center = theme::WINDOW_SIZE / 2.0;
-        let ink = theme::ink(matches!(
+        let dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        ));
+        );
+        let ink = theme::ink(dark);
         let count = wheel.slices.len();
         let grow = self.hover_grow;
         let inner_radius = theme::INNER_RADIUS;
@@ -567,11 +568,6 @@ impl Render for WheelView {
             }
         }
 
-        push(
-            circle_outline(center, theme::DISC_RADIUS - 0.5),
-            Some(1.0),
-            color(ink, 0.16).into(),
-        );
         let hub_radius = theme::HUB_RADIUS;
         push(
             circle_outline(center, hub_radius),
@@ -591,9 +587,9 @@ impl Render for WheelView {
             .top(px(center - disc_size / 2.0))
             .size(px(disc_size))
             .rounded_full()
-            .bg(color(ink, 0.10))
-            .border_1()
-            .border_color(color(ink, 0.14));
+            // same material as the woi menu: the glass's own edge, the
+            // shared tint, no extra rim
+            .bg(theme::glass_tint(dark));
 
         let canvas_el = canvas(
             move |_bounds, _window, _cx| (),
