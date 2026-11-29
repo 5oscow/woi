@@ -5,7 +5,20 @@
 # Double-clicking it installs woi into /Applications and opens it (see
 # scripts/dmg/Installer.swift). Needs Xcode's swiftc and SetFile, and lets
 # Finder lay out the window (macOS may ask once to allow controlling Finder).
+#
+# Signing: see scripts/signing.sh (Developer ID when the keychain has one).
+# --notarize also sends the finished image to Apple's notary service and
+# staples the ticket, using the notarytool keychain profile named by
+# WOI_NOTARY_PROFILE (default "woi-notary"); it needs a Developer ID.
 set -euo pipefail
+
+NOTARIZE=0
+for arg in "$@"; do
+    case "$arg" in
+        --notarize) NOTARIZE=1 ;;
+        *) echo "usage: $0 [--notarize]" >&2; exit 2 ;;
+    esac
+done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VOLUME="woi"
@@ -18,6 +31,12 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+source "$ROOT/scripts/signing.sh"
+if [ "$NOTARIZE" = 1 ] && [ "$WOI_SIGN_IDENTITY" = "-" ]; then
+    echo "--notarize needs a Developer ID Application certificate in the keychain" >&2
+    exit 1
+fi
 
 "$ROOT/scripts/bundle.sh" --release
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$ROOT/dist/woi.app/Contents/Info.plist")"
@@ -57,7 +76,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - --timestamp=none "$APP"
+sign_code "$APP"
 codesign --verify --deep --strict "$APP"
 
 # window background (1x + 2x in one TIFF)
@@ -136,6 +155,15 @@ ATTACHED=0
 rm -f "$DMG"
 hdiutil convert -quiet "$WORK/rw.dmg" -format UDZO -imagekey zlib-level=9 -o "$DMG"
 
+if [ "$WOI_SIGN_IDENTITY" != "-" ]; then
+    codesign --force --sign "$WOI_SIGN_IDENTITY" --timestamp "$DMG"
+fi
+if [ "$NOTARIZE" = 1 ]; then
+    xcrun notarytool submit "$DMG" --keychain-profile "${WOI_NOTARY_PROFILE:-woi-notary}" --wait
+    xcrun stapler staple "$DMG"
+    spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+fi
+
 # the .dmg file's own Finder icon (local nicety: downloads drop it; the
 # mounted disk keeps the woi icon either way)
 cat > "$WORK/seticon.swift" <<'SWIFT'
@@ -146,5 +174,5 @@ SWIFT
 swiftc -O "$WORK/seticon.swift" -o "$WORK/seticon" 2>/dev/null
 "$WORK/seticon" "$ROOT/assets/woi.icns" "$DMG"
 
-echo "built $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"
+echo "built $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '), $(signing_summary)$([ "$NOTARIZE" = 1 ] && echo ", notarized"))"
 shasum -a 256 "$DMG"

@@ -53,6 +53,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - --timestamp=none "$APP"
-codesign --verify --deep --strict "$APP"
-echo "built $APP (version $VERSION, $PROFILE)"
+source "$ROOT/scripts/signing.sh"
+sign_code "$APP"
+echo "built $APP (version $VERSION, $PROFILE, $(signing_summary))"

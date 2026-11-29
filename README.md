@@ -266,6 +266,10 @@ woi --debug-motion                        # frame-by-frame check of wheel open/c
 woi --snapshot .snapshots                 # requires --features snapshot
 ```
 
+Both scripts sign with the first "Developer ID Application" certificate in your keychain
+(hardened runtime), or ad-hoc without one. `make-dmg.sh --notarize` also notarizes and
+staples the disk image, using a `notarytool` keychain profile named `woi-notary`.
+
 Scripts: `bundle.sh` (app bundle), `make-dmg.sh` + `dmg/` (installer disk image),
 `conversion-matrix.sh` (every offered conversion),
 `e2e.sh` (real drags; takes over the mouse), `make-icon.py` + `make-icns.sh` (logo
