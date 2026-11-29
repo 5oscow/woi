@@ -22,6 +22,7 @@ Working end to end on the owner's machine (verified live by the owner and by aut
 | woi menu (`home.rs`) | Liquid Glass panel in the dead center of the screen under the pointer (`Panel::show_dead_center`). Opens on relaunch while running (gpui `on_reopen`) or Open woi. Shows the three wheels with their current keys; dragging files over a card sends `Input::OpenWheel` (no key needed). Esc, ⌘W, or losing focus once the mouse is up hides it. |
 | Settings (`settings.rs`, `settings_view.rs`) | Launch at login (`SMAppService.mainAppService`, off by default, `woi_mac::prefs`), wheel keys (`WheelKeys`, any of ⇧⌘⌃⌥, a taken key swaps), save location (next to the original or one folder; a missing folder falls back). Stored in NSUserDefaults `app.woi.woi`; applied live to the controller and the menu. |
 | App bundle | `scripts/bundle.sh` makes an ad-hoc signed `dist/woi.app` (LSUIElement, no Dock icon). |
+| Installer | `scripts/make-dmg.sh` makes `dist/woi-<version>.dmg`: the woi logo as the disk icon, one "Install woi" item on a hand-drawn paper background (`scripts/dmg/background.swift`, seeded so builds match). "Install woi" (`scripts/dmg/Installer.swift`) carries woi.app in its Resources; double-clicking it quits a running woi, replaces `/Applications/woi.app` (admin prompt only if the folder isn't writable), clears the quarantine flag on the copy, opens woi twice so the woi menu shows, and ejects the image. |
 
 **Not built yet** (the wheel shows "No conversions available" for these): see [Roadmap](#roadmap).
 
@@ -37,6 +38,7 @@ source env.sh                      # self-contained toolchain (.toolchain/), Rus
 cargo test --workspace
 scripts/bundle.sh                  # release build + dist/woi.app + ad-hoc codesign
 open dist/woi.app                  # run; quit from the menu-bar icon or `pkill -x woi`
+scripts/make-dmg.sh                # dist/woi-<version>.dmg installer (Finder lays out its window)
 scripts/e2e.sh all                 # REAL synthetic drags (takes over the mouse for ~5 s per scenario)
 scripts/conversion-matrix.sh       # every offered conversion on generated fixtures
 cargo run -p woi-app --features snapshot -- --snapshot .snapshots   # design PNGs, no screen permission needed
@@ -54,7 +56,7 @@ crates/woi-core   conversion engine, no gpui, no AppKit UI
 crates/woi-mac    macOS glue via objc2 (drag tracking, panel control, glass, actions, status item), no gpui
 crates/woi-app    the `woi` binary: gpui UI + controller + app wiring
 crates/woi-cli    dev tool: `woi-cli formats <file>`, `woi-cli convert <file> <ext> [--out-dir D]`
-scripts/          bundle.sh, e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
+scripts/          bundle.sh, make-dmg.sh (+ dmg/), e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
 ```
 
 ### woi-core (`crates/woi-core/src`)
@@ -113,6 +115,7 @@ Why it feels instant: the wheel and HUD windows are created at startup and *park
 11. Logging is metadata only on purpose (counts, formats, extensions). Keep it that way.
 12. **Never destroy a window that had keyboard focus** (the woi menu, Settings). AppKit aborts in `-[_NSTouchBarFinderObservation invalidate]` a moment later. Both windows are created on first use and then only hidden (`Panel::retire`) and shown again; Settings' close button is intercepted with `on_window_should_close` → hide.
 13. gpui reports a relaunch (`on_reopen`) only while woi has no visible window. The wheel and HUD retire when idle, so this is the normal state; while Settings is open, a relaunch does nothing.
+14. Finder and the DMG window layout (`make-dmg.sh`): Finder saves icon view settings to `.DS_Store` only a few seconds later and only while the window stays open (closing at once throws them away); on eject it writes its stale view state back over the good one; and its layout pass deletes `.VolumeIcon.icns`. So the script waits for the saved settings, keeps a copy, and restores it plus the volume icon on a second, `-nobrowse` mount Finder never sees. Also don't name an AppleScript variable `options` there: it silently drops the settings. Finder draws item labels in black over a background picture, even in Dark Mode.
 
 ## Known issues and measurements
 
