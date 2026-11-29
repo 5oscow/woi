@@ -74,6 +74,8 @@ mod glass;
 pub use glass::*;
 mod motion;
 pub use motion::DISMISS_MS;
+mod prefs;
+pub use prefs::*;
 
 const SHIFT_MASK: u64 = 1 << 17;
 const CONTROL_MASK: u64 = 1 << 18;
@@ -597,6 +599,62 @@ impl Panel {
         self.window.alphaValue() > 0.5 && !self.window.ignoresMouseEvents()
     }
 
+    /// Set up a borderless, focusable menu window: transparent (a glass
+    /// backdrop draws the surface), floating above normal windows, on every
+    /// Space.
+    pub fn configure_menu(&self) {
+        self.window.setOpaque(false);
+        self.window.setBackgroundColor(Some(&NSColor::clearColor()));
+        self.window.setHasShadow(true);
+        self.window.setHidesOnDeactivate(false);
+        self.window.setLevel(NSPopUpMenuWindowLevel - 1);
+        self.window.setCollectionBehavior(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+
+    /// Put the window in the exact center of the screen under the mouse
+    /// pointer (the whole screen, not just the area below the menu bar),
+    /// make it key and bring it front.
+    pub fn show_dead_center(&self) {
+        let cursor = sample_input().cursor;
+        let screens = screen_rects();
+        let screen = screens
+            .iter()
+            .find(|rect| {
+                cursor.x >= rect.x
+                    && cursor.x < rect.x + rect.width
+                    && cursor.y >= rect.y
+                    && cursor.y < rect.y + rect.height
+            })
+            .or(screens.first())
+            .copied()
+            .unwrap_or(ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1200.0,
+            });
+        let frame = self.window.frame();
+        let (left, top) = dead_center_origin(screen, (frame.size.width, frame.size.height));
+        self.window.setAlphaValue(1.0);
+        self.window.setIgnoresMouseEvents(false);
+        self.window.setFrameOrigin(NSPoint::new(
+            left,
+            primary_screen_height() - top - frame.size.height,
+        ));
+        self.window.makeKeyAndOrderFront(None);
+        self.window.orderFrontRegardless();
+    }
+
+    /// Make an already visible window key and bring it to the front.
+    pub fn bring_front(&self) {
+        self.window.makeKeyAndOrderFront(None);
+        self.window.orderFrontRegardless();
+    }
+
     /// The underlying NSWindow (main thread only).
     pub fn window(&self) -> objc2::rc::Retained<NSWindow> {
         self.window.clone()
@@ -636,6 +694,15 @@ pub fn screen_rects() -> Vec<ScreenRect> {
             }
         })
         .collect()
+}
+
+/// Top-left origin (CG coordinates) that puts a window of `size` exactly in
+/// the middle of `screen`, rounded to whole points so it renders crisply.
+pub fn dead_center_origin(screen: ScreenRect, size: (f64, f64)) -> (f64, f64) {
+    (
+        (screen.x + (screen.width - size.0) / 2.0).round(),
+        (screen.y + (screen.height - size.1) / 2.0).round(),
+    )
 }
 
 /// Clamp a wheel center so the window stays fully inside `screen`;
@@ -1003,6 +1070,26 @@ mod tests {
             files,
         );
         assert!(matches!(events.as_slice(), [DragEvent::Started { .. }]));
+    }
+
+    #[test]
+    fn dead_center_on_primary_and_secondary_screens() {
+        let primary = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        assert_eq!(dead_center_origin(primary, (560.0, 400.0)), (476.0, 291.0));
+        // a second display to the left, offset vertically
+        let left = ScreenRect {
+            x: -1920.0,
+            y: -200.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let (x, y) = dead_center_origin(left, (560.0, 400.0));
+        assert_eq!((x + 280.0, y + 200.0), (-960.0, 340.0));
     }
 
     #[test]

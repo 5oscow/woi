@@ -19,7 +19,7 @@ objc2-core-graphics = { version = "=0.3.2", default-features = false, features =
     "CGEvent", "CGEventSource", "CGEventTypes",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "NSArray", "NSData", "NSEnumerator", "NSString", "NSURL", "NSValue",
+    "NSArray", "NSData", "NSEnumerator", "NSError", "NSString", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "std", "objc2-core-foundation", "CALayer", "CAAnimation", "CAMediaTiming", "CAMediaTimingFunction", "CATransaction", "CATransform3D",

@@ -7,6 +7,7 @@ use std::time::Duration;
 use woi_core::{Format, Tool};
 use woi_mac::{Modifier, ScreenPoint};
 
+use crate::settings::WheelKeys;
 use crate::theme::{DROP_GRACE_MS, TAP_MS};
 use crate::wheel::{FileAction, Slice, SliceId, Wheel};
 
@@ -33,6 +34,12 @@ pub enum Input {
     ModifierReleased {
         modifier: Modifier,
         held: Duration,
+    },
+    /// Open `kind` without a key: the drag is hovering that wheel's card in
+    /// the woi menu. Ignored unless a file drag is in progress.
+    OpenWheel {
+        kind: WheelKind,
+        cursor: ScreenPoint,
     },
     DragEnded,
     PointerMoved {
@@ -244,6 +251,7 @@ pub struct Controller {
     hud_visible: bool,
     job_set: Option<JobSet>,
     last_cursor: ScreenPoint,
+    keys: WheelKeys,
 }
 
 impl Controller {
@@ -258,7 +266,13 @@ impl Controller {
             hud_visible: false,
             job_set: None,
             last_cursor: ScreenPoint::default(),
+            keys: WheelKeys::default(),
         }
+    }
+
+    /// Which modifier opens which wheel (from Settings).
+    pub fn set_keys(&mut self, keys: WheelKeys) {
+        self.keys = keys;
     }
 
     /// Source of the Tools wheel (none by default).
@@ -342,6 +356,34 @@ impl Controller {
         }
     }
 
+    /// Show the `kind` wheel for the drag in progress (shared by a key press
+    /// and by hovering a card in the woi menu).
+    fn show_kind(&mut self, kind: WheelKind, cursor: ScreenPoint) -> Vec<Effect> {
+        let Some(open) = self.open.take() else {
+            return Vec::new();
+        };
+        if open.kind == kind && open.shown {
+            self.open = Some(open);
+            return Vec::new();
+        }
+        // the Convert wheel is prebuilt at drag start, off the
+        // modifier -> show path
+        let wheel = if open.kind == kind {
+            open.wheel
+        } else {
+            self.build_wheel(kind, &open.files)
+        };
+        self.open = Some(Open {
+            kind,
+            wheel,
+            files: open.files,
+            hover: None,
+            grace_started: false,
+            shown: true,
+        });
+        vec![Effect::ShowWheel { kind, cursor }, Effect::UpdateWheel]
+    }
+
     pub fn update(&mut self, input: Input) -> Vec<Effect> {
         match input {
             Input::DragStarted { files, .. } => {
@@ -368,32 +410,14 @@ impl Controller {
             Input::ModifierPressed { modifier, cursor } => {
                 // the HUD later appears where the wheel last opened
                 self.last_cursor = cursor;
-                let Some(kind) = wheel_kind(modifier) else {
+                let Some(kind) = self.keys.kind_for(modifier) else {
                     return Vec::new();
                 };
-                let Some(open) = self.open.take() else {
-                    return Vec::new();
-                };
-                if open.kind == kind && open.shown {
-                    self.open = Some(open);
-                    return Vec::new();
-                }
-                // the Convert wheel is prebuilt at drag start, off the
-                // modifier -> show path
-                let wheel = if open.kind == kind {
-                    open.wheel
-                } else {
-                    self.build_wheel(kind, &open.files)
-                };
-                self.open = Some(Open {
-                    kind,
-                    wheel,
-                    files: open.files,
-                    hover: None,
-                    grace_started: false,
-                    shown: true,
-                });
-                vec![Effect::ShowWheel { kind, cursor }, Effect::UpdateWheel]
+                self.show_kind(kind, cursor)
+            }
+            Input::OpenWheel { kind, cursor } => {
+                self.last_cursor = cursor;
+                self.show_kind(kind, cursor)
             }
             Input::ModifierReleased { modifier, held } => {
                 // Files and wheel stay: pressing again reopens, and a drop
@@ -401,7 +425,7 @@ impl Controller {
                 match self.open.as_mut() {
                     Some(open)
                         if open.shown
-                            && wheel_kind(modifier) == Some(open.kind)
+                            && self.keys.kind_for(modifier) == Some(open.kind)
                             && held >= Duration::from_millis(TAP_MS) =>
                     {
                         open.shown = false;
@@ -780,26 +804,6 @@ impl Controller {
     }
 }
 
-impl WheelKind {
-    /// The modifier that opens this wheel (inverse of `wheel_kind`).
-    pub fn modifier(self) -> Modifier {
-        match self {
-            WheelKind::Convert => Modifier::Shift,
-            WheelKind::Tools => Modifier::Command,
-            WheelKind::Actions => Modifier::Control,
-        }
-    }
-}
-
-fn wheel_kind(modifier: Modifier) -> Option<WheelKind> {
-    match modifier {
-        Modifier::Shift => Some(WheelKind::Convert),
-        Modifier::Command => Some(WheelKind::Tools),
-        Modifier::Control => Some(WheelKind::Actions),
-        Modifier::Option => None,
-    }
-}
-
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -886,6 +890,70 @@ mod tests {
             modifier: Modifier::Shift,
             cursor: ScreenPoint { x: 100.0, y: 100.0 },
         });
+    }
+
+    fn shown_kind(effects: &[Effect]) -> Option<WheelKind> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::ShowWheel { kind, .. } => Some(*kind),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn remapped_keys_open_their_wheels() {
+        let mut controller = controller();
+        let mut keys = WheelKeys::default();
+        keys.assign(WheelKind::Convert, Modifier::Option);
+        controller.set_keys(keys);
+        controller.update(Input::DragStarted { files: vec![jpg()] });
+        let cursor = ScreenPoint { x: 10.0, y: 10.0 };
+        // Shift no longer opens anything; Option opens Convert
+        let shift = controller.update(Input::ModifierPressed {
+            modifier: Modifier::Shift,
+            cursor,
+        });
+        assert_eq!(shown_kind(&shift), None);
+        let option = controller.update(Input::ModifierPressed {
+            modifier: Modifier::Option,
+            cursor,
+        });
+        assert_eq!(shown_kind(&option), Some(WheelKind::Convert));
+        // releasing the remapped key after a hold closes it
+        assert!(matches!(
+            controller.update(release(Modifier::Option, 600)).as_slice(),
+            [Effect::HideWheel {
+                reason: HideReason::Released
+            }]
+        ));
+    }
+
+    #[test]
+    fn open_wheel_needs_a_drag_and_shows_that_kind() {
+        let mut controller = controller();
+        let cursor = ScreenPoint { x: 50.0, y: 60.0 };
+        assert!(
+            controller
+                .update(Input::OpenWheel {
+                    kind: WheelKind::Tools,
+                    cursor
+                })
+                .is_empty()
+        );
+        controller.update(Input::DragStarted { files: vec![jpg()] });
+        let effects = controller.update(Input::OpenWheel {
+            kind: WheelKind::Actions,
+            cursor,
+        });
+        assert_eq!(shown_kind(&effects), Some(WheelKind::Actions));
+        // hovering the same card again does nothing
+        assert!(
+            controller
+                .update(Input::OpenWheel {
+                    kind: WheelKind::Actions,
+                    cursor
+                })
+                .is_empty()
+        );
     }
 
     fn release(modifier: Modifier, held_ms: u64) -> Input {

@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/woi-icon.png" width="160" alt="woi"></p>
+
 # woi
 
 **Drag a file, tap a key, drop it on a slice.**
@@ -19,7 +21,7 @@ Requires a Mac with Apple Silicon running macOS 13 Ventura or later.
 
 ## Install
 
-1. Download `woi-1.0.1.zip` from the [latest release](https://github.com/sirrayi/woi-releases/releases/latest)
+1. Download the `woi-<version>.zip` file from the [latest release](https://github.com/5oscow/woi-releases/releases/latest)
    and double-click it to unzip.
 2. Drag **woi.app** into your **Applications** folder.
 3. Open woi. Because woi isn't distributed through the App Store, macOS asks you to
@@ -34,10 +36,34 @@ Requires a Mac with Apple Silicon running macOS 13 Ventura or later.
    ```
 4. The woi wheel icon appears in your menu bar. That's it, woi is running.
 
-**Start woi automatically:** System Settings → General → Login Items → click **+** under
-"Open at Login" and choose woi.
+**Start woi automatically:** open woi's **Settings** and turn on **Launch at login**
+(off by default).
 
 **Quit woi:** click the wheel icon in the menu bar → **Quit woi**.
+
+---
+
+## The woi menu
+
+Open woi again while it's already running (double-click it in Applications, or use
+Spotlight or Launchpad), or choose **Open woi** from the menu-bar icon. The woi menu
+appears in the dead center of your screen: it shows the three wheels and which key opens
+each one, with buttons for **Settings** and **Quit woi**.
+
+**Drag a file onto one of its cards** to open that wheel without pressing any key.
+**Esc** or clicking anywhere else closes the menu.
+
+## Settings
+
+Open it from the menu-bar icon (**Settings…**, ⌘,) or from the woi menu. Changes apply
+right away.
+
+- **Launch at login**: start woi when you log in. Off until you turn it on.
+- **Wheel keys**: pick which key (⇧ Shift, ⌘ Command, ⌃ Control or ⌥ Option) opens
+  Convert, Tools and Actions. Choosing a key another wheel already uses swaps the two.
+- **Save location**: save results next to the original file (the default), or always in
+  one folder you choose, such as Downloads. If that folder goes missing, woi goes back
+  to saving next to the original.
 
 woi needs **no special permissions** to see your drags. macOS only asks once, the first
 time you convert a PowerPoint deck (see [Optional extras](#optional-extras)).
@@ -57,6 +83,8 @@ time you convert a PowerPoint deck (see [Optional extras](#optional-extras)).
    | **Command** ⌘ | **Tools** | Compress, resize, rotate, cut out, merge, zip… |
    | **Control** ⌃ | **Actions** | Copy path, copy or move somewhere, Terminal, AirDrop |
 
+   These are the default keys; you can change them in [Settings](#settings).
+
 3. The wheel appears around your cursor. Move onto a slice; the center of the wheel
    tells you what that slice will do.
 4. **Let go of the mouse on the slice.** A small pill shows progress, then the result.
@@ -75,7 +103,8 @@ time you convert a PowerPoint deck (see [Optional extras](#optional-extras)).
 
 ### Where results go
 
-- New files are saved **next to the original**, e.g. `photo.heic` → `photo.jpg`,
+- New files are saved **next to the original** (or in the folder you picked in
+  [Settings](#settings)), e.g. `photo.heic` → `photo.jpg`,
   `photo compressed.jpg`, `photo cutout.png`.
 - woi **never overwrites**. If the name is taken, it adds a number: `photo 2.jpg`.
 - If the folder is read-only, results go to your **Downloads** folder instead.
@@ -200,27 +229,29 @@ available").
 | PowerPoint conversion fails | Open PowerPoint once and close any welcome screen, then try again. Allow woi under System Settings → Privacy & Security → Automation. |
 | Want to see what happened | The log is at `~/Library/Logs/woi/woi.log` (no file names are ever recorded). |
 
-**Uninstall:** quit woi, then drag `woi.app` to the Trash. Optionally delete
-`~/Library/Logs/woi`. woi stores nothing else.
+**Uninstall:** turn off Launch at login in Settings if you turned it on, quit woi, then
+drag `woi.app` to the Trash. Optionally delete `~/Library/Logs/woi` and run
+`defaults delete app.woi.woi` to remove its settings. woi stores nothing else.
 
 ---
 
 ## Building from source
 
-*For the developer. The source is private; release builds are published at
-[sirrayi/woi-releases](https://github.com/sirrayi/woi-releases).*
+woi is open source under the [MIT License](LICENSE). Contributions are welcome: open an
+issue or a pull request. Release builds are published at
+[5oscow/woi-releases](https://github.com/5oscow/woi-releases).
 
 Built in Rust on [GPUI](https://github.com/zed-industries/zed) (pinned git revision, see
 `crates/woi-app/Cargo.toml`). Project state, architecture and roadmap:
 [HANDOFF.md](HANDOFF.md).
 
-The Rust toolchain is self-contained under `.toolchain/` (`rustup` with
-`CARGO_HOME`/`RUSTUP_HOME` pointed there, pinned by `rust-toolchain.toml`). Xcode
-Command Line Tools are required; full Xcode is not (GPUI's `runtime_shaders` compiles
-Metal shaders at runtime).
+You need an Apple Silicon Mac on macOS 13+, the Xcode Command Line Tools and
+[rustup](https://rustup.rs) (`rust-toolchain.toml` picks the Rust version). Full Xcode is
+not needed: GPUI's `runtime_shaders` compiles Metal shaders at runtime.
 
 ```sh
-source env.sh
+git clone https://github.com/5oscow/woi.git && cd woi
+source env.sh              # optional: uses a self-contained .toolchain/ if you made one
 cargo test --workspace
 scripts/bundle.sh          # release build → dist/woi.app (ad-hoc signed)
 open dist/woi.app
@@ -238,7 +269,8 @@ woi --snapshot .snapshots                 # requires --features snapshot
 ```
 
 Scripts: `bundle.sh` (app bundle), `conversion-matrix.sh` (every offered conversion),
-`e2e.sh` (real drags; takes over the mouse), `make-icon.py` (logo assets).
+`e2e.sh` (real drags; takes over the mouse), `make-icon.py` + `make-icns.sh` (logo
+assets).
 
 Layout:
 
@@ -247,4 +279,6 @@ Layout:
 - `crates/woi-app`: the `woi` binary (gpui UI, controller, wiring)
 - `crates/woi-cli`: `woi-cli` for converting from the terminal
 
-© woi. All rights reserved.
+## License
+
+[MIT](LICENSE) © 2026 5oscow

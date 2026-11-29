@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
-use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString,
     NSSharingService, NSSharingServiceNameSendViaAirDrop, NSWorkspace,
@@ -66,6 +67,13 @@ pub fn reveal_in_finder(_mtm: MainThreadMarker, paths: &[PathBuf]) {
         .collect();
     let array = NSArray::from_retained_slice(&urls);
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&array);
+}
+
+/// Open a URL (e.g. a System Settings pane) with its default handler.
+pub fn open_url(_mtm: MainThreadMarker, url: &str) {
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
 }
 
 /// AirDrop sharing; needs the app activated for the picker to appear.
@@ -137,18 +145,62 @@ pub fn choose_folder(
 
 const MENU_BAR_ICON: &[u8] = include_bytes!("../../../assets/woi-menubar.svg");
 
+/// What a menu-bar item asks the app to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCommand {
+    OpenHome,
+    OpenSettings,
+}
+
+pub struct MenuTargetIvars {
+    on_command: Box<dyn Fn(MenuCommand)>,
+}
+
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and the class adds
+    // no Drop-sensitive state beyond its ivars.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "WoiMenuTarget"]
+    #[ivars = MenuTargetIvars]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(openHome:))]
+        fn open_home(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            (self.ivars().on_command)(MenuCommand::OpenHome);
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            (self.ivars().on_command)(MenuCommand::OpenSettings);
+        }
+    }
+);
+
+impl MenuTarget {
+    fn new(mtm: MainThreadMarker, on_command: Box<dyn Fn(MenuCommand)>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { on_command });
+        // SAFETY: plain -[NSObject init] on a freshly allocated instance.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
 /// Menu-bar status item; hold the returned value for the process lifetime.
 pub struct StatusItem {
-    item: objc2::rc::Retained<objc2_app_kit::NSStatusItem>,
+    item: Retained<objc2_app_kit::NSStatusItem>,
+    /// Menu items hold their target weakly; this keeps it alive.
+    _target: Retained<MenuTarget>,
 }
 
 impl StatusItem {
-    /// Installs a "woi" status item with a quit menu.
-    pub fn install(mtm: MainThreadMarker) -> StatusItem {
+    /// Installs the woi status item: Open woi, Settings…, Quit woi.
+    pub fn install(mtm: MainThreadMarker, on_command: Box<dyn Fn(MenuCommand)>) -> StatusItem {
         use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength};
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
-            // the woi wheel mark, drawn as a template so it follows the menu bar
+            // the wheel o of the woi wordmark, drawn as a template so it
+            // follows the menu bar
             let data = objc2_foundation::NSData::with_bytes(MENU_BAR_ICON);
             let image = NSImage::initWithData(objc2::AnyThread::alloc(), &data);
             if let Some(image) = image {
@@ -160,20 +212,31 @@ impl StatusItem {
                 button.setTitle(&NSString::from_str("woi"));
             }
         }
+        let target = MenuTarget::new(mtm, on_command);
         let menu = NSMenu::new(mtm);
-        let version = NSString::from_str(concat!("woi ", env!("CARGO_PKG_VERSION")));
-        let title_item = NSMenuItem::new(mtm);
-        title_item.setTitle(&version);
-        title_item.setEnabled(false);
-        menu.addItem(&title_item);
+        let add = |title: &str, key: &str, action: objc2::runtime::Sel, targeted: bool| {
+            let entry = NSMenuItem::new(mtm);
+            entry.setTitle(&NSString::from_str(title));
+            entry.setKeyEquivalent(&NSString::from_str(key));
+            // SAFETY: the selectors exist on the target (or on NSApplication
+            // for terminate:, reached through the responder chain).
+            unsafe {
+                entry.setAction(Some(action));
+                if targeted {
+                    entry.setTarget(Some(&target));
+                }
+            }
+            menu.addItem(&entry);
+        };
+        add("Open woi", "", objc2::sel!(openHome:), true);
+        add("Settings…", ",", objc2::sel!(openSettings:), true);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let quit = NSMenuItem::new(mtm);
-        quit.setTitle(&NSString::from_str("Quit woi"));
-        quit.setKeyEquivalent(&NSString::from_str("q"));
-        unsafe { quit.setAction(Some(objc2::sel!(terminate:))) };
-        menu.addItem(&quit);
+        add("Quit woi", "q", objc2::sel!(terminate:), false);
         item.setMenu(Some(&menu));
-        StatusItem { item }
+        StatusItem {
+            item,
+            _target: target,
+        }
     }
 
     /// The button window's frame in screen coordinates (x, y, w, h).

@@ -2,7 +2,11 @@
 
 mod app;
 mod controller;
+mod home;
 mod hud;
+mod logo;
+mod settings;
+mod settings_view;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod theme;

@@ -7,21 +7,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ActivationPolicy, App, AsyncApp, Bounds, Point, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, prelude::*, px, size,
+    ActivationPolicy, App, AsyncApp, Bounds, Point, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use woi_core::{Engine, Format};
 use woi_mac::{
-    DragEvent, DragMonitor, Modifier, Panel, ScreenPoint, airdrop, choose_folder,
+    DragEvent, DragMonitor, MenuCommand, Modifier, Panel, ScreenPoint, airdrop, choose_folder,
     copy_paths_to_clipboard, open_terminal, terminal_directory,
 };
 
 use crate::controller::{
     ActionOutcome, Controller, Effect, HudState, Input, TransferVerb, WheelKind,
 };
+use crate::home::{HOME_HEIGHT, HOME_RADIUS, HOME_WIDTH, HomeCommand, HomeView};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudView};
+use crate::settings::Settings;
+use crate::settings_view::{SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsView};
 use crate::theme::{self};
 use crate::wheel::FileAction;
 use crate::wheel::WheelView;
@@ -207,11 +210,22 @@ struct Shell {
     hud_generation: Cell<u64>,
     /// When the wheel window was last brought back on screen.
     wheel_parked_at: Cell<Option<Instant>>,
+    settings: RefCell<Settings>,
+    /// The woi menu, created on first use and then only hidden and shown:
+    /// destroying a window that had keyboard focus makes AppKit abort
+    /// (its Touch Bar observer outlives the window).
+    home: RefCell<Option<(gpui::WindowHandle<HomeView>, Rc<Panel>)>>,
+    /// The Settings window, kept the same way.
+    settings_window: RefCell<Option<(gpui::WindowHandle<SettingsView>, Rc<Panel>)>>,
 }
 
 enum AppMessage {
     Ctrl(Input),
     Effects(Vec<Effect>),
+    Menu(MenuCommand),
+    Home(HomeCommand),
+    SettingsChanged(Settings),
+    HideSettings,
     Transfer {
         copy: bool,
         files: Vec<PathBuf>,
@@ -230,9 +244,10 @@ fn start_shell(cx: &mut App) -> Option<Rc<Shell>> {
         let engine = Arc::clone(&engine);
         move |files: &[PathBuf]| engine.tools_for(files)
     };
-    let controller = Rc::new(RefCell::new(
-        Controller::new(Arc::new(outputs)).with_tools(Arc::new(tools)),
-    ));
+    let settings = Settings::load();
+    let mut controller = Controller::new(Arc::new(outputs)).with_tools(Arc::new(tools));
+    controller.set_keys(settings.keys);
+    let controller = Rc::new(RefCell::new(controller));
     let (app_tx, app_rx) = async_channel::unbounded::<AppMessage>();
     let sink = effect_sink(&app_tx);
     let (wheel, wheel_panel) = open_wheel_window(cx, Rc::clone(&controller), Rc::clone(&sink))?;
@@ -248,6 +263,9 @@ fn start_shell(cx: &mut App) -> Option<Rc<Shell>> {
         wheel_generation: Cell::new(0),
         hud_generation: Cell::new(0),
         wheel_parked_at: Cell::new(None),
+        settings: RefCell::new(settings),
+        home: RefCell::new(None),
+        settings_window: RefCell::new(None),
     });
     let looped = Rc::clone(&shell);
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -255,6 +273,11 @@ fn start_shell(cx: &mut App) -> Option<Rc<Shell>> {
             match message {
                 AppMessage::Ctrl(input) => dispatch(&looped, input, cx),
                 AppMessage::Effects(effects) => execute_effects(&looped, effects, cx),
+                AppMessage::Menu(MenuCommand::OpenHome) => open_home(&looped, cx),
+                AppMessage::Menu(MenuCommand::OpenSettings) => open_settings(&looped, cx),
+                AppMessage::Home(command) => home_command(&looped, command, cx),
+                AppMessage::SettingsChanged(settings) => apply_settings(&looped, settings, cx),
+                AppMessage::HideSettings => hide_settings(&looped),
                 AppMessage::Transfer {
                     copy,
                     files,
@@ -545,7 +568,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                     let job = woi_core::Job {
                         input: file,
                         to,
-                        output_dir: None,
+                        output_dir: shell.settings.borrow().output_dir(),
                     };
                     let progress = shell.engine.spawn(job).progress;
                     watch_job(progress, first_job + index as u64, to.label(), shell, cx);
@@ -571,7 +594,7 @@ fn execute_effects(shell: &Rc<Shell>, effects: Vec<Effect>, cx: &mut AsyncApp) {
                     let job = woi_core::ToolJob {
                         tool,
                         inputs,
-                        output_dir: None,
+                        output_dir: shell.settings.borrow().output_dir(),
                     };
                     let progress = shell.engine.spawn_tool(job).progress;
                     watch_job(progress, first_job + index as u64, tool.label(), shell, cx);
@@ -748,12 +771,17 @@ fn outcome_kind(outcome: &crate::controller::ActionOutcome) -> &'static str {
     }
 }
 
-fn install_status_item() -> Option<woi_mac::StatusItem> {
+fn install_status_item(menu_tx: async_channel::Sender<AppMessage>) -> Option<woi_mac::StatusItem> {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         log::warn!("status item skipped: not on main thread");
         return None;
     };
-    let item = woi_mac::StatusItem::install(mtm);
+    let item = woi_mac::StatusItem::install(
+        mtm,
+        Box::new(move |command| {
+            menu_tx.try_send(AppMessage::Menu(command)).ok();
+        }),
+    );
     match item.frame() {
         Some((x, y, width, height)) => {
             log::info!("status item: installed frame=({x:.0},{y:.0},{width:.0},{height:.0})");
@@ -766,6 +794,269 @@ fn install_status_item() -> Option<woi_mac::StatusItem> {
     Some(item)
 }
 
+/// Open the woi menu in the dead center of the screen (created on first
+/// use, then reused), or bring it back there if it is already showing.
+fn open_home(shell: &Rc<Shell>, cx: &mut AsyncApp) {
+    let existing = shell.home.borrow().clone();
+    let (handle, panel) = match existing {
+        Some(existing) => existing,
+        None => match create_home(shell, cx) {
+            Some(created) => {
+                shell.home.replace(Some(created.clone()));
+                created
+            }
+            None => return,
+        },
+    };
+    let keys = shell.settings.borrow().keys;
+    handle
+        .update(cx, |view, _window, cx| {
+            view.keys = keys;
+            cx.notify();
+        })
+        .ok();
+    // native window calls stay out of gpui updates (see HANDOFF lesson 5)
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        panel.show_dead_center();
+        handle
+            .update(cx, |view, window, cx| {
+                window.focus(&view.focus_handle(), cx)
+            })
+            .ok();
+    })
+    .detach();
+    log::info!("menu opened");
+}
+
+fn create_home(
+    shell: &Rc<Shell>,
+    cx: &mut AsyncApp,
+) -> Option<(gpui::WindowHandle<HomeView>, Rc<Panel>)> {
+    let keys = shell.settings.borrow().keys;
+    let tx = shell.app_tx.clone();
+    let on_command: Rc<dyn Fn(HomeCommand)> = Rc::new(move |command| {
+        tx.try_send(AppMessage::Home(command)).ok();
+    });
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered_at(
+            Point::new(px(400.), px(400.)),
+            size(px(HOME_WIDTH), px(HOME_HEIGHT)),
+        ))),
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: true,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let handle = cx.update(|cx| {
+        cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let mut view = HomeView::new(keys, on_command, cx);
+                // Clicking elsewhere hides the menu, but only once the mouse
+                // is up: dragging a file onto a card starts with a click in
+                // another app.
+                view.subscriptions.push(cx.observe_window_activation(
+                    window,
+                    |view, window, cx| {
+                        if !window.is_window_active() {
+                            let handle = gpui::Window::window_handle(window);
+                            let on_command = view.on_command();
+                            cx.spawn(async move |_view, cx| {
+                                hide_home_when_released(handle, on_command, cx).await
+                            })
+                            .detach();
+                        }
+                    },
+                ));
+                view
+            })
+        })
+        .map_err(|error| log::error!("menu window: {error}"))
+        .ok()
+    })?;
+    let panel = cx.update(|cx| panel_for(&handle, cx))?;
+    panel.configure_menu();
+    woi_mac::GlassBackdrop::install(
+        &panel,
+        woi_mac::ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: HOME_WIDTH as f64,
+            height: HOME_HEIGHT as f64,
+        },
+        HOME_RADIUS as f64,
+    );
+    Some((handle, panel))
+}
+
+/// After the menu loses focus: hide it once the mouse button is up, unless
+/// it got focus back meanwhile (or a drag onto one of its cards is going).
+async fn hide_home_when_released(
+    window: gpui::AnyWindowHandle,
+    on_command: Rc<dyn Fn(HomeCommand)>,
+    cx: &mut AsyncApp,
+) {
+    loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(120))
+            .await;
+        if !woi_mac::sample_input().primary_button_down {
+            break;
+        }
+    }
+    let inactive = window
+        .update(cx, |_, window, _cx| !window.is_window_active())
+        .unwrap_or(false);
+    if inactive {
+        on_command(HomeCommand::Close);
+    }
+}
+
+fn hide_home(shell: &Rc<Shell>) {
+    if let Some((_, panel)) = shell.home.borrow().as_ref() {
+        panel.retire();
+    }
+}
+
+fn home_command(shell: &Rc<Shell>, command: HomeCommand, cx: &mut AsyncApp) {
+    match command {
+        HomeCommand::Close => hide_home(shell),
+        HomeCommand::OpenSettings => {
+            hide_home(shell);
+            open_settings(shell, cx);
+        }
+        HomeCommand::Quit => cx.update(|cx| cx.quit()),
+        HomeCommand::OpenWheel(kind) => {
+            let cursor = woi_mac::sample_input().cursor;
+            dispatch(shell, Input::OpenWheel { kind, cursor }, cx);
+        }
+    }
+}
+
+/// Open the Settings window in the middle of the screen (created on first
+/// use, then reused).
+fn open_settings(shell: &Rc<Shell>, cx: &mut AsyncApp) {
+    let existing = shell.settings_window.borrow().clone();
+    let (handle, panel) = match existing {
+        Some(existing) => existing,
+        None => match create_settings(shell, cx) {
+            Some(created) => {
+                shell.settings_window.replace(Some(created.clone()));
+                created
+            }
+            None => return,
+        },
+    };
+    let settings = shell.settings.borrow().clone();
+    handle
+        .update(cx, |view, _window, cx| {
+            view.refresh(settings);
+            cx.notify();
+        })
+        .ok();
+    cx.update(|cx| cx.activate(true));
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if !panel.is_ordered_in() {
+            panel.show_dead_center();
+        } else {
+            panel.bring_front();
+        }
+        handle
+            .update(cx, |view, window, cx| {
+                window.focus(&view.focus_handle(), cx)
+            })
+            .ok();
+    })
+    .detach();
+    log::info!("settings opened");
+}
+
+fn create_settings(
+    shell: &Rc<Shell>,
+    cx: &mut AsyncApp,
+) -> Option<(gpui::WindowHandle<SettingsView>, Rc<Panel>)> {
+    let settings = shell.settings.borrow().clone();
+    let tx = shell.app_tx.clone();
+    let on_change: Rc<dyn Fn(Settings)> = Rc::new(move |settings| {
+        tx.try_send(AppMessage::SettingsChanged(settings)).ok();
+    });
+    let hide_tx = shell.app_tx.clone();
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        hide_tx.try_send(AppMessage::HideSettings).ok();
+    });
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered_at(
+            Point::new(px(400.), px(400.)),
+            size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)),
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("woi Settings".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_background: WindowBackgroundAppearance::Opaque,
+        focus: true,
+        show: false,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let handle = cx.update(|cx| {
+        cx.open_window(options, |window, cx| {
+            // the close button hides the window instead of destroying it
+            let close = Rc::clone(&on_close);
+            window.on_window_should_close(cx, move |_window, _cx| {
+                close();
+                false
+            });
+            cx.new(|cx| SettingsView::new(settings, on_change, on_close, cx))
+        })
+        .map_err(|error| log::error!("settings window: {error}"))
+        .ok()
+    })?;
+    let panel = cx.update(|cx| panel_for(&handle, cx))?;
+    Some((handle, panel))
+}
+
+fn hide_settings(shell: &Rc<Shell>) {
+    if let Some((_, panel)) = shell.settings_window.borrow().as_ref() {
+        panel.retire();
+    }
+}
+
+/// Store new settings and apply them to the wheels and an open menu.
+fn apply_settings(shell: &Rc<Shell>, settings: Settings, cx: &mut AsyncApp) {
+    settings.save();
+    shell.controller.borrow_mut().set_keys(settings.keys);
+    log::info!(
+        "settings: keys {:?}/{:?}/{:?}, save {}",
+        settings.keys.convert,
+        settings.keys.tools,
+        settings.keys.actions,
+        if settings.save_folder.is_some() {
+            "to a folder"
+        } else {
+            "next to the original"
+        }
+    );
+    let keys = settings.keys;
+    shell.settings.replace(settings);
+    let home = shell.home.borrow().as_ref().map(|(handle, _)| *handle);
+    if let Some(home) = home {
+        home.update(cx, |view, _window, cx| {
+            view.keys = keys;
+            cx.notify();
+        })
+        .ok();
+    }
+}
+
 pub fn run_resident() {
     std::panic::set_hook(Box::new(|info| {
         let location = info
@@ -774,12 +1065,34 @@ pub fn run_resident() {
             .unwrap_or_else(|| "unknown".into());
         log::error!("PANIC at {location}: {info}");
     }));
-    application().run(|cx: &mut App| {
+    // Launching woi again while it runs (double-click in Finder, Spotlight,
+    // Launchpad) opens the woi menu. gpui only reports it while no window is
+    // visible, which is the idle state: the wheel and HUD retire when unused.
+    let (reopen_tx, reopen_rx) = async_channel::unbounded::<()>();
+    let app = application();
+    app.on_reopen(move |_cx| {
+        reopen_tx.try_send(()).ok();
+    });
+    app.run(move |cx: &mut App| {
         cx.set_activation_policy(ActivationPolicy::Accessory);
         let Some(shell) = start_shell(cx) else {
             cx.quit();
             return;
         };
+        let reopen_app_tx = shell.app_tx.clone();
+        cx.spawn(async move |_cx: &mut AsyncApp| {
+            while reopen_rx.recv().await.is_ok() {
+                log::info!("reopened: showing the woi menu");
+                if reopen_app_tx
+                    .send(AppMessage::Menu(MenuCommand::OpenHome))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let (drag_tx, drag_rx) = async_channel::unbounded::<DragEvent>();
         let monitor = match DragMonitor::start(drag_tx) {
             Ok(monitor) => monitor,
@@ -789,7 +1102,7 @@ pub fn run_resident() {
                 return;
             }
         };
-        let status_item = install_status_item();
+        let status_item = install_status_item(shell.app_tx.clone());
         let app_tx = shell.app_tx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             // both live as long as the app: dropping them uninstalls
@@ -858,8 +1171,7 @@ pub fn debug_resident_drop(input: PathBuf, kind: WheelKind, slice: usize) {
                 },
                 cx,
             );
-            let modifier = kind.modifier();
-            dispatch(&shell, Input::ModifierPressed { modifier, cursor }, cx);
+            dispatch(&shell, Input::OpenWheel { kind, cursor }, cx);
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;

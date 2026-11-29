@@ -48,7 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppleEventsUsageDescription</key><string>woi asks Microsoft PowerPoint to save slides as PDF.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSHumanReadableCopyright</key><string>Copyright woi. All rights reserved.</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 5oscow. MIT License.</string>
 </dict>
 </plist>
 PLIST

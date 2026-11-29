@@ -7,7 +7,11 @@ elif [ -n "${ZSH_VERSION:-}" ]; then
 else
     _woi_root="/Users/r23/Desktop/woi"
 fi
-export CARGO_HOME="$_woi_root/.toolchain/cargo"
-export RUSTUP_HOME="$_woi_root/.toolchain/rustup"
-export PATH="$CARGO_HOME/bin:$PATH"
+# Without a local .toolchain/ (a fresh clone), the normal rustup install in
+# ~/.cargo is used and rust-toolchain.toml picks the Rust version.
+if [ -d "$_woi_root/.toolchain" ]; then
+    export CARGO_HOME="$_woi_root/.toolchain/cargo"
+    export RUSTUP_HOME="$_woi_root/.toolchain/rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+fi
 unset _woi_root

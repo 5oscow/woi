@@ -225,7 +225,7 @@ pub fn run(out_dir: &Path) {
         )));
         controller.borrow_mut().update(Input::DragStarted { files });
         controller.borrow_mut().update(Input::ModifierPressed {
-            modifier: kind.modifier(),
+            modifier: crate::settings::WheelKeys::default().modifier_for(kind),
             cursor,
         });
         if let Some(offset) = hover_offset {
