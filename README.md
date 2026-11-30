@@ -1,8 +1,18 @@
-<p align="center"><img src="assets/woi-icon.png" width="160" alt="woi"></p>
+<p align="center"><img src="assets/woi-icon.png" width="128" alt="woi"></p>
 
-# woi
+<h1 align="center">woi</h1>
 
-**Drag a file, tap a key, drop it on a slice.**
+<p align="center"><b>Drag a file, tap a key, drop it on a slice.</b></p>
+
+<p align="center">
+  <a href="https://github.com/5oscow/woi-releases/releases/latest"><b>Download for Mac</b></a>
+  &nbsp;·&nbsp; macOS 13+ on Apple Silicon &nbsp;·&nbsp; free and open source
+</p>
+
+<p align="center">
+  <img src="docs/media/demo.gif" width="860" alt="In Finder, a PDF is dragged out and ⌘ tapped: the Tools wheel opens and the PDF is rotated. Then a photo is dragged out and Shift tapped: the Convert wheel opens and the photo is saved as a JPEG next to the original.">
+  <br><sub><a href="docs/media/demo.mp4">Watch the demo in full quality (MP4)</a></sub>
+</p>
 
 woi is a tiny macOS utility that converts, compresses and moves files with a radial
 wheel that appears right under your cursor while you drag. No windows, no Dock icon,
@@ -30,6 +40,8 @@ Requires a Mac with Apple Silicon running macOS 13 Ventura or later.
    prompt.
 4. The woi wheel icon appears in your menu bar. That's it, woi is running.
 
+<p align="center"><img src="docs/media/installer.png" width="560" alt="The woi disk image window: the woi icon circled in marker with a handwritten note saying double-click me, labelled Install woi, above the words Double-click to install."></p>
+
 **Start woi automatically:** open woi's **Settings** and turn on **Launch at login**
 (off by default).
 
@@ -47,6 +59,8 @@ each one, with buttons for **Settings** and **Quit woi**.
 **Drag a file onto one of its cards** to open that wheel without pressing any key.
 **Esc** or clicking anywhere else closes the menu.
 
+<p align="center"><img src="docs/media/menu.png" width="620" alt="The woi menu: a glass panel with the woi logo and three cards, Convert (Shift), Tools (Command) and Actions (Control), with Settings and Quit woi buttons."></p>
+
 ## Settings
 
 Open it from the menu-bar icon (**Settings…**, ⌘,) or from the woi menu. Changes apply
@@ -58,6 +72,8 @@ right away.
 - **Save location**: save results next to the original file (the default), or always in
   one folder you choose, such as Downloads. If that folder goes missing, woi goes back
   to saving next to the original.
+
+<p align="center"><img src="docs/media/settings.png" width="420" alt="woi Settings: Launch at login switch, a key picker for each wheel, and the save location choice."></p>
 
 woi needs **no special permissions** to see your drags. macOS only asks once, the first
 time you convert a PowerPoint deck (see [Optional extras](#optional-extras)).
@@ -78,6 +94,19 @@ time you convert a PowerPoint deck (see [Optional extras](#optional-extras)).
    | **Control** ⌃ | **Actions** | Copy path, copy or move somewhere, Terminal, AirDrop |
 
    These are the default keys; you can change them in [Settings](#settings).
+
+   <table>
+     <tr>
+       <td><img src="docs/media/convert.png" alt="Convert wheel open over Finder while dragging Alfama.heic, hovering JPG: the center reads Convert to JPG."></td>
+       <td><img src="docs/media/tools.png" alt="Tools wheel for Itinerary.pdf with Compress, Rotate, Split and Zip, hovering Rotate: the center reads Rotate 90° right."></td>
+       <td><img src="docs/media/actions.png" alt="Actions wheel for Sintra.heic with Copy path, Copy, Move, Terminal and AirDrop."></td>
+     </tr>
+     <tr>
+       <td align="center"><b>Convert</b> (Shift)</td>
+       <td align="center"><b>Tools</b> (⌘)</td>
+       <td align="center"><b>Actions</b> (⌃)</td>
+     </tr>
+   </table>
 
 3. The wheel appears around your cursor. Move onto a slice; the center of the wheel
    tells you what that slice will do.
@@ -268,6 +297,7 @@ Both scripts sign with the first "Developer ID Application" certificate in your 
 staples the disk image, using a `notarytool` keychain profile named `woi-notary`.
 
 Scripts: `bundle.sh` (app bundle), `make-dmg.sh` + `dmg/` (installer disk image),
+`media/capture.sh` (README screenshots and demo; takes over the screen),
 `conversion-matrix.sh` (every offered conversion),
 `e2e.sh` (real drags; takes over the mouse), `make-icon.py` + `make-icns.sh` (logo
 assets).

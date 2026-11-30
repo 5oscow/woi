@@ -56,7 +56,8 @@ crates/woi-core   conversion engine, no gpui, no AppKit UI
 crates/woi-mac    macOS glue via objc2 (drag tracking, panel control, glass, actions, status item), no gpui
 crates/woi-app    the `woi` binary: gpui UI + controller + app wiring
 crates/woi-cli    dev tool: `woi-cli formats <file>`, `woi-cli convert <file> <ext> [--out-dir D]`
-scripts/          bundle.sh, make-dmg.sh (+ dmg/), e2e.sh (+ e2e/drag.swift), conversion-matrix.sh
+scripts/          bundle.sh, make-dmg.sh (+ dmg/), e2e.sh (+ e2e/drag.swift), conversion-matrix.sh,
+                  media/capture.sh + media/stage.swift (README shots and demo into docs/media/)
 ```
 
 ### woi-core (`crates/woi-core/src`)
