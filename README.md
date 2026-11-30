@@ -25,12 +25,9 @@ Requires a Mac with Apple Silicon running macOS 13 Ventura or later.
    and open it.
 2. Double-click **Install woi**. It puts woi in your **Applications** folder (replacing
    an older copy), opens it with the woi menu showing, and ejects the disk image.
-3. The first time only: woi isn't distributed through the App Store, so macOS asks you to
-   confirm the installer:
-   - macOS says it can't verify the developer of "Install woi"; click **Done**.
-   - Go to **System Settings → Privacy & Security**, scroll down, and click
-     **Open Anyway** next to the "Install woi" message. Confirm with your password or
-     Touch ID, then double-click **Install woi** again.
+3. macOS asks whether to open "Install woi" because it came from the internet; click
+   **Open**. woi is signed with a Developer ID and notarized by Apple, so that's the only
+   prompt.
 4. The woi wheel icon appears in your menu bar. That's it, woi is running.
 
 **Start woi automatically:** open woi's **Settings** and turn on **Launch at login**
@@ -219,7 +216,7 @@ available").
 
 | Problem | Fix |
 |---|---|
-| "Install woi" or "woi" can't be opened | See step 3 of [Install](#install). For a copy of woi.app installed by hand, run `xattr -dr com.apple.quarantine /Applications/woi.app`. |
+| "woi can't be opened" | Download the DMG again from the [latest release](https://github.com/5oscow/woi-releases/releases/latest): release builds are signed and notarized. A build you made yourself without a Developer ID needs `xattr -dr com.apple.quarantine /Applications/woi.app`. |
 | No wheel appears | Check the wheel icon is in the menu bar. Tap the key *while* the mouse button is still down and the file is moving. |
 | The wheel is empty / "No conversions available" | That format isn't supported, or needs ffmpeg/PowerPoint. |
 | "already as small as it gets" | The file was already well compressed. Nothing was changed. |
