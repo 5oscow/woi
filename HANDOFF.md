@@ -3,7 +3,7 @@
 Open source under the MIT License (`LICENSE`; `publish = false` only keeps it off crates.io), macOS-only (Apple Silicon, macOS 13+), written in Rust on GPUI.
 It is a "drag a file, tap a modifier key, a radial wheel appears at the cursor, drop on a slice" utility, inspired by the *idea* of Tangerine for Mac. No Tangerine code, assets, icon or wording is used.
 
-Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). GitHub: `5oscow/woi` (remote `origin`; the account was renamed from `sirrayi`, and the old URL redirects). Release builds: `5oscow/woi-releases`.
+Everything for this project, including the Rust toolchain, lives under `~/Desktop/woi` (the owner asked for that). GitHub: `5oscow/woi` (remote `origin`; the account was renamed from `sirrayi`, and the old URL redirects). Release builds: the Releases page of `5oscow/woi` (`gh release create vX.Y.Z -R 5oscow/woi`). The old `5oscow/woi-releases` repo is archived.
 
 ## Status (after the fifth session: woi menu, Settings, new logo, open source)
 

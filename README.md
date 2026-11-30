@@ -5,7 +5,7 @@
 <p align="center"><b>Drag a file, tap a key, drop it on a slice.</b></p>
 
 <p align="center">
-  <a href="https://github.com/5oscow/woi-releases/releases/latest"><b>Download for Mac</b></a>
+  <a href="https://github.com/5oscow/woi/releases/latest"><b>Download for Mac</b></a>
   &nbsp;·&nbsp; macOS 13+ on Apple Silicon &nbsp;·&nbsp; free and open source
 </p>
 
@@ -31,7 +31,7 @@ Requires a Mac with Apple Silicon running macOS 13 Ventura or later.
 
 ## Install
 
-1. Download `woi-<version>.dmg` from the [latest release](https://github.com/5oscow/woi-releases/releases/latest)
+1. Download `woi-<version>.dmg` from the [latest release](https://github.com/5oscow/woi/releases/latest)
    and open it.
 2. Double-click **Install woi**. It puts woi in your **Applications** folder (replacing
    an older copy), opens it with the woi menu showing, and ejects the disk image.
@@ -245,7 +245,7 @@ available").
 
 | Problem | Fix |
 |---|---|
-| "woi can't be opened" | Download the DMG again from the [latest release](https://github.com/5oscow/woi-releases/releases/latest): release builds are signed and notarized. A build you made yourself without a Developer ID needs `xattr -dr com.apple.quarantine /Applications/woi.app`. |
+| "woi can't be opened" | Download the DMG again from the [latest release](https://github.com/5oscow/woi/releases/latest): release builds are signed and notarized. A build you made yourself without a Developer ID needs `xattr -dr com.apple.quarantine /Applications/woi.app`. |
 | No wheel appears | Check the wheel icon is in the menu bar. Tap the key *while* the mouse button is still down and the file is moving. |
 | The wheel is empty / "No conversions available" | That format isn't supported, or needs ffmpeg/PowerPoint. |
 | "already as small as it gets" | The file was already well compressed. Nothing was changed. |
@@ -261,8 +261,8 @@ drag `woi.app` to the Trash. Optionally delete `~/Library/Logs/woi` and run
 ## Building from source
 
 woi is open source under the [MIT License](LICENSE). Contributions are welcome: open an
-issue or a pull request. Release builds are published at
-[5oscow/woi-releases](https://github.com/5oscow/woi-releases).
+issue or a pull request. Release builds are on the
+[Releases page](https://github.com/5oscow/woi/releases).
 
 Built in Rust on [GPUI](https://github.com/zed-industries/zed) (pinned git revision, see
 `crates/woi-app/Cargo.toml`). Project state, architecture and roadmap:
